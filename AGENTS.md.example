@@ -4,8 +4,8 @@
 
 1. **优先检索知识库**：
    - 遇到宏观、跨文档、对比总结类问题（例如“总结我记录过的所有……方案”），先调用 `kb_browse_wiki`（可传 `topic="TAGS"` 按标签速览，或指定主题名），或用 `kb_list_docs` 列出条目，再决定精读哪些文档。
-   - 遇到具体技术问题、术语或报错排查，调用 `kb_search(query, extra_terms=[...], topic=..., tag=..., only_notes=...)`；检索时可主动补充 2~4 个中英文同义词或技术缩写到 `extra_terms` 提高召回率。
-   - `kb_search` 只返回候选摘要与片段，确认高度相关后，调用 `kb_read_doc(doc_id, section=...)` 精读原文关键章节。
+   - 遇到具体技术问题、术语或报错排查，调用 `kb_search(query, extra_terms=[...], topic=..., tag=..., only_notes=...)`；检索时可主动补充 2~4 个中英文同义词或技术缩写到 `extra_terms` 提高召回率。若首次检索结果为空，主动换词并补充 `extra_terms` 重试一次。
+   - `kb_search` 只返回候选摘要与片段，确认高度相关后，调用 `kb_read_doc(doc_id, section=...)` 精读原文关键章节；若返回 `truncated=True` 或 `section_found=False`，请依据返回的 `available_sections` 精确指定 `section` 分段读取。
    - 如需查阅某页提取的图表，可结合 `kb_read_doc` 返回的 `assets` 图片路径直接读取分析。
 
 2. **严格引用来源**：
@@ -14,8 +14,9 @@
 
 3. **读写闭环（经验沉淀与追加）**：
    - 当用户说“记到知识库”、“沉淀下来”、“保存这个排障记录”时，先将问题背景、根因分析、解决步骤和关键命令整理为清晰的结构化 Markdown，再调用 `kb_save_note(title, content, topic, tags, mode="overwrite")` 落盘并自动更新索引和 Wiki。
-   - 当用户说“补充到之前的笔记里”、“追加这条经验”时，使用 `kb_save_note(..., mode="append")` 追加并保留历史记录与标签。
+   - 当用户说“补充到之前的笔记里”、“追加这条经验”时，使用 `kb_save_note(..., mode="append")`（省略 `topic` 可自动保留原笔记主题）追加并保留历史记录与标签。
 
-4. **入库与维护**：
-   - 当用户将新 PDF/Word/PPT/Markdown 放入知识库 `raw/` 目录并要求入库时，调用 `kb_ingest` 触发增量解析与建索引。
+4. **入库与维护诊断**：
+   - 当用户将新 PDF/Word/PPT/Markdown 放入知识库 `raw/` 目录并要求入库时，调用 `kb_ingest(path=..., use_llm=...)` 触发增量解析与建索引。
+   - 需要检查知识库健康状态、条目统计、分词/向量配置或排查入库失败记录时，调用 `kb_status()`。
    - 需要清理已下线文档或作废笔记时，先向用户确认再调用 `kb_delete(doc_id, delete_files=...)`。

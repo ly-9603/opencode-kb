@@ -3,6 +3,24 @@
 All notable changes to `opencode-kb` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to Semantic Versioning.
 
+## [2.1.0] - 2026-12-12
+
+### Added
+- **MCP Tool Metadata & Parameters**: annotated all 8 `FastMCP` tools with readable `title` and `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), added optional `use_llm: bool = True` and structured error output to `kb_ingest`, and upgraded dependency lower bound to `mcp>=1.10.0,<2.0.0`.
+- **Smart Encoding & Chinese Office Support**: added zero-dependency `read_text_smart()` (`utf-8-sig` -> `utf-8` -> `gb18030` -> fallback) across text parsing, note reading/appending, index rebuild, and CLI `--file`; added Chinese Word heading styles (`标题`, `标题 1`..`4`) and recursive PPTX `GroupShape` parsing.
+- **Web Console SPA & Note Append Workflow**: added plain-language Chinese channel badges (`语义摘要`, `全文词频`, `多词精准`, `子串匹配`, `向量语义`, `DeepSeek 精排`), interactive Wiki SPA navigation (`./INDEX.md`, `./TAGS.md`, `./<slug>.md`, `../docs/...`, `../notes/...`), reader `"追加到此笔记"` shortcut, note title auto-fill for `topic`/`tags`, `/` search shortcut, keyboard-accessible upload dropzone, and per-file upload error isolation.
+- **CLI & Regression Suite**: added `opencode-kb --version` and dedicated CLI regression tests (`tests/test_cli.py`), plus expanded test coverage for retrieval attribution, GB18030/BOM/Office parsing, orphan asset cleanup, exact-match delete safety, MCP annotations, and Web Console streaming/zero-CDN contracts.
+
+### Changed
+- **Web Console Non-Blocking Execution & Streaming Upload Guard**: offloaded blocking `kb.*` routes to Starlette/AnyIO threadpools and enforced early `413` rejection via `Content-Length` pre-check plus streaming byte-limit enforcement in `/api/upload`.
+- **Pipeline Thread Safety & Batch Embeddings**: guarded `KnowledgeBaseService` write operations and Wiki refreshes with `threading.RLock`, batched `embed_texts` calls in chunks of 32, and kept `PRAGMA journal_mode=WAL` initialization in `ensure_schema()` while tuning per-connection `busy_timeout`, `synchronous=NORMAL`, and `foreign_keys=ON`.
+- **Agent & Config Examples**: cleaned non-schema `_comment_remote_example` from `opencode.json.example` (documented remote HTTP MCP config in `README.md`), and expanded `AGENTS.md.example` with `kb_status`, empty-search `extra_terms` retry, and `available_sections` slice reading guidance.
+
+### Fixed
+- **Retrieval Precision & Rerank Stability**: prevented `doc_semantic` hits from polluting Chunk 0 when chunk-level hits exist for the same document, reused mixed tokenization in `_make_snippet`, normalized full-width ASCII and Chinese punctuation in `tokenizer.py`, preserved safe line overlap in long-paragraph `chunker.py` splits, widened rerank snippet/summary context, and hardened `<think>` stripping + `raw_decode` JSON extraction in `llm_client.py`.
+- **Note Append, Safe Deletion & Rebuild Resilience**: preserved original note `topic` when `topic` is omitted in `append` mode (CLI, MCP, Web, and service), disabled fuzzy substring matching in `delete_doc` (`allow_fuzzy=False` + escaped `LIKE`), pruned stale per-doc assets on re-ingestion, preserved frontmatter `source_path`/`source_type` on canonical re-ingest, escaped `|` in `WikiManager` Markdown tables, isolated single-file parse errors during `rebuild_index`, and validated `LLM_TIMEOUT_SECONDS > 0` in `load_config`.
+- **Web UI Highlights & Markdown Tables**: fixed `.result-card` `aria-current="true"` selection state and supported escaped `\|` cells and `#{1,6}` headings in the Web Markdown renderer.
+
 ## [2.0.0] - 2026-12-12
 
 ### Breaking Changes

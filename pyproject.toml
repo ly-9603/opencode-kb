@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencode-kb"
-version = "2.0.0"
+version = "2.1.0"
 description = "Zero-weight, pure-PyPI, cross-platform personal AI knowledge base and MCP server for OpenCode + DeepSeek-V4.1-Flash"
 readme = "README.md"
 license = {text = "MIT"}
@@ -13,7 +13,7 @@ authors = [
   {name = "opencode-kb contributors"},
 ]
 dependencies = [
-  "mcp>=1.2.0,<2.0.0",
+  "mcp>=1.10.0,<2.0.0",
   "openai>=1.40.0",
   "httpx>=0.27.0",
   "starlette>=0.40.0",

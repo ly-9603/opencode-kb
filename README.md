@@ -1,8 +1,8 @@
-# opencode-kb (v2.0.0)
+# opencode-kb (v2.1.0)
 
 面向 **Windows 与 Linux 独立内网个人使用** 的零权重、纯 PyPI、开源（MIT）AI 知识库、**8 工具 MCP Server** 与 **零 CDN 本地 Web 控制台**，专为 **`opencode` + `DeepSeek-V4.1-Flash-1017`** 协同设计。
 
-> **2.0 说明**：`v2.0.0` 移除早期兼容迁移包袱，采用精简高效的 Schema 200（`docs_fts` 与纯分块 `chunks_fts` 职责分离）并新增内网即开即用的 `opencode-kb ui` 本地工作台。从旧版升级时，直接运行一次 `opencode-kb rebuild` 即可从现有 Markdown 无损生成 2.0 索引。
+> **版本说明**：`v2.1.0` 在 Schema 200 架构上全面升级了检索归因精度、GB18030 / 中文 Office 解析、MCP `ToolAnnotations`、Web 控制台无刷新 Wiki 导航与笔记读写闭环。若从 `v1.x` 早期版本升级，运行一次 `opencode-kb rebuild` 即可从现有 Markdown 无损重建索引；`v2.0.0` 工作区可直接平滑升级。
 
 ---
 
@@ -15,9 +15,9 @@
    - **零命中自扩展与 Listwise 精排**：零命中时自动向 DeepSeek 请求同义词扩检；命中后送 DeepSeek 做 Listwise 精排，带指数退避重试与离线降级。
    - **可选内部 Embedding Hook**：配置 `EMBEDDING_API_URL` + `EMBEDDING_MODEL` 即可启用第 5 路余弦向量检索（纯 Python `array('f')` 存储于 `chunk_vectors`，零 numpy 依赖）。
 3. **零 CDN 本地 Web 控制台（`opencode-kb ui`）**：
-   - 采用清晰“工程人话”与自解释布局，零外部 CDN/字体请求、内置严格 CSP 安全响应头；
-   - 支持 **检索与精读**（同义词扩检、毫秒耗时显示、章节目录跳转、PDF/PPT 提取附图画廊预览）、**Wiki 地图**（`INDEX`/`TAGS`/主题页）、**沉淀笔记**（覆盖/追加双模式 + 已有标题自动补全）、**入库与维护**（拖拽上传直接入库、增量扫描、清理、重建、Doctor 自检、自定义词典热添加与浅色/深色/跟随系统主题切换）。
-4. **智能 PDF 视觉路由与并发解析**：自动过滤页眉/页脚小 Logo，仅对扫描页、显著大图及稀疏文本矢量框图页触发 `pypdfium2` 渲染；DOCX/PPTX 配图按 `SHA-256` 去重后并发调用多模态接口转录 Markdown 表格与 Mermaid 架构图。
+   - 采用清晰“工程人话”与自解释布局，零外部 CDN/字体请求、内置严格 CSP 安全响应头与线程池非阻塞路由；
+   - 支持 **检索与精读**（中文人话命中通道徽标：`语义摘要` / `全文词频` / `多词精准` / `子串匹配` / `向量语义` 与 `DeepSeek 精排`、同义词扩检、毫秒耗时显示、章节目录跳转、PDF/PPT 提取附图画廊预览、阅读器一键“追加到此笔记”）、**Wiki 地图**（`INDEX`/`TAGS`/主题页与文档链接无刷新 SPA 跳转）、**沉淀笔记**（覆盖/追加双模式 + 已有标题自动回填原主题与标签）、**入库与维护**（流式大小防护的拖拽上传、增量扫描、清理、重建、Doctor 自检、自定义词典热添加与浅色/深色/跟随系统主题切换）。
+4. **智能 PDF 视觉路由、中文编码与 Office 兼容解析**：自动识别 UTF-8 BOM 与 Windows 内网常见 `GB18030`/`GBK` 文本编码，支持中文版 Word（`标题`/`标题 1~4`）样式与 PPTX 组合图形（`GroupShape`）递归提取；PDF 自动过滤页眉/页脚小 Logo，仅对扫描页、显著大图及稀疏文本矢量框图页触发 `pypdfium2` 渲染；DOCX/PPTX 配图按 `SHA-256` 去重后并发调用多模态接口转录 Markdown 表格与 Mermaid 架构图。
 5. **结构安全与原子落盘**：分块器精确匹配变长代码围栏，超长 Markdown 表格切分时自动在续块顶部重复表头；配置、Markdown 与 Wiki 全部采用临时文件 + `os.replace` 原子写入。
 
 ---
@@ -78,13 +78,36 @@ opencode-kb ui --kb-root D:/my-kb --open
 
 ### 3. 接入 `opencode`
 
-将 [opencode.json.example](opencode.json.example) 与 [AGENTS.md.example](AGENTS.md.example) 合并至 `~/.config/opencode/` 即可通过 `stdio`（或 Linux 常驻 HTTP）调用知识库。
+将 [opencode.json.example](opencode.json.example) 与 [AGENTS.md.example](AGENTS.md.example) 合并至 `~/.config/opencode/` 即可通过 `stdio` 调用知识库。
+
+若在 Linux 或本地后台以常驻 HTTP 模式运行 MCP Server：
+
+```bash
+opencode-kb serve --transport streamable-http --host 127.0.0.1 --port 8181 --kb-root ~/my-kb
+```
+
+可在 `opencode.json` 的 `mcp` 节点中改用 `remote` 配置接入：
+
+```json
+{
+  "mcp": {
+    "personal-kb": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8181/mcp",
+      "enabled": true
+    }
+  }
+}
+```
 
 ---
 
 ## 常用 CLI 命令
 
 ```bash
+# 查看已安装版本
+opencode-kb --version
+
 # 增量入库 raw/ 或指定目录（SHA-256 跳过未变更文件）
 opencode-kb ingest --kb-root D:/my-kb
 
@@ -115,11 +138,13 @@ opencode-kb rebuild --kb-root D:/my-kb
 
 ## 暴露给 `opencode` 的 8 个 MCP 工具
 
-- `kb_browse_wiki(topic?, max_chars=25000)`：浏览 `INDEX.md`、`TAGS.md`（传 `'TAGS'`）或指定主题页
-- `kb_search(query, extra_terms?, topic?, tag?, only_notes=False, top_k=8, rerank=True)`：4 路加权混合检索 + 零命中自扩展 + Listwise 精排
-- `kb_read_doc(doc_id, section?, max_chars=30000)`：读取整篇或按章节切片原文及关联图片路径
-- `kb_save_note(title, content, topic="经验沉淀", tags?, mode="overwrite")`：保存或追加（`mode="append"`）经验笔记
-- `kb_ingest(path?, force=False)`：增量解析并入库文件/目录
-- `kb_list_docs(topic?, tag?, only_notes=False, limit=50)`：按条件列出文档/笔记元数据
-- `kb_delete(doc_id, delete_files=False)`：删除指定文档或笔记记录（可选同步清理文件）
-- `kb_status()`：查看知识库统计、向量状态与失败记录
+全部工具均已配置可读 `title` 与 MCP `ToolAnnotations`（精确声明 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`，便于 `opencode` 自动区分只读检索与破坏性删除操作）：
+
+- `kb_browse_wiki(topic?, max_chars=25000)`：浏览 `INDEX.md`、`TAGS.md`（传 `'TAGS'`）或指定主题页（只读幂等）
+- `kb_search(query, extra_terms?, topic?, tag?, only_notes=False, top_k=8, rerank=True)`：4 路加权混合检索 + 零命中自扩展 + Listwise 精排，`top_k` 自动夹紧至 `[1, 50]`（只读幂等）
+- `kb_read_doc(doc_id, section?, max_chars=30000)`：读取整篇或按章节切片原文及关联图片路径；章节未命中或内容截断时返回 `available_sections` 引导切片精读（只读幂等）
+- `kb_save_note(title, content, topic?, tags?, mode="overwrite")`：保存或追加（`mode="append"`）经验笔记；追加模式省略 `topic` 时自动保留原笔记主题
+- `kb_ingest(path?, force=False, use_llm=True)`：增量解析并入库文件/目录，支持 `use_llm=False` 离线快入与结构化错误返回
+- `kb_list_docs(topic?, tag?, only_notes=False, limit=50)`：按条件列出文档/笔记元数据（只读幂等）
+- `kb_delete(doc_id, delete_files=False)`：按精确 `doc_id`/路径/标题删除指定文档或笔记记录，杜绝模糊误删（`destructiveHint=True`）
+- `kb_status()`：查看知识库统计、向量/分词状态与失败记录（只读幂等）

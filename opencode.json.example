@@ -18,6 +18,5 @@
         "LLM_MODEL": "DeepSeek-V4.1-Flash-1017"
       }
     }
-  },
-  "_comment_remote_example": "Linux 常驻 HTTP 模式时可用 type='remote', url='http://127.0.0.1:8181/mcp'"
+  }
 }
