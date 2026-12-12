@@ -92,16 +92,17 @@
                 <p id="reader-meta" class="muted-meta"></p>
               </div>
               <div class="reader-head-actions">
+                <button type="button" id="open-edit-meta-btn" class="btn-secondary" hidden>编辑分类/标签</button>
                 <button type="button" id="reader-append-note-btn" class="btn-secondary" hidden>追加到此笔记</button>
                 <button type="button" id="open-delete-btn" class="btn-danger-outline" hidden>删除此条目</button>
               </div>
             </div>
 
             <div class="reader-tabs" id="reader-tabs" hidden>
-              <div class="tablist" focusgroup="tablist nomemory" aria-label="文档查看方式">
-                <button type="button" id="tab-content" aria-selected="true" focusgroupstart>原文精读</button>
-                <button type="button" id="tab-sections">章节目录</button>
-                <button type="button" id="tab-assets">关联截图</button>
+              <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="文档查看方式">
+                <button type="button" id="tab-content" role="tab" aria-controls="panel-content" aria-selected="true" focusgroupstart>原文精读</button>
+                <button type="button" id="tab-sections" role="tab" aria-controls="panel-sections" aria-selected="false">章节目录</button>
+                <button type="button" id="tab-assets" role="tab" aria-controls="panel-assets" aria-selected="false">关联截图</button>
               </div>
 
               <div role="tabpanel" id="panel-content" aria-labelledby="tab-content" tabindex="0">
@@ -183,7 +184,8 @@
             </label>
             <label class="field">
               <span class="field-label">所属主题</span>
-              <input type="text" id="note-topic" value="经验沉淀" placeholder="例如：运维、架构、数据库">
+              <input type="text" id="note-topic" list="existing-topics-list" placeholder="默认：经验沉淀（追加时自动保留原主题）">
+              <datalist id="existing-topics-list"></datalist>
             </label>
           </div>
 
@@ -247,9 +249,23 @@
               <p class="hint-text">检查 Python 依赖、SQLite 完整性及内网模型配置状态。</p>
               <button type="button" id="btn-doctor" class="btn-secondary">运行自检</button>
             </div>
+            <div class="ops-item">
+              <h3>知识库体检 (Lint)</h3>
+              <p class="hint-text">排查缺漏摘要/同义词、重复标题、孤儿附图目录及断链资源。</p>
+              <button type="button" id="btn-lint" class="btn-secondary">执行体检</button>
+            </div>
+            <div class="ops-item">
+              <h3>补全离线语义 (Enrich)</h3>
+              <p class="hint-text">当内网 DeepSeek 在线时，为纯离线入库条目补充摘要与同义词。</p>
+              <button type="button" id="btn-enrich" class="btn-secondary">补全离线条目</button>
+            </div>
           </div>
           <div id="ops-summary" class="ops-summary" hidden></div>
-          <pre id="ops-output" class="ops-output" hidden></pre>
+          <div id="ops-cards" class="ops-cards" hidden></div>
+          <details id="ops-raw-details" class="ops-raw-details" hidden>
+            <summary>查看原始 JSON 详情</summary>
+            <pre id="ops-output" class="ops-output"></pre>
+          </details>
         </section>
 
         <section class="ops-block">
@@ -300,6 +316,50 @@
     <form method="dialog" class="dialog-actions">
       <button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button>
       <button type="submit" value="confirm" class="btn-danger">确认删除</button>
+    </form>
+  </dialog>
+
+  <dialog id="edit-meta-dialog" closedby="any" aria-labelledby="edit-meta-title">
+    <h1 id="edit-meta-title">编辑分类与标签</h1>
+    <p id="edit-meta-desc"></p>
+    <label class="field">
+      <span class="field-label">所属主题</span>
+      <input type="text" id="edit-meta-topic" list="existing-topics-list" required placeholder="例如：运维、架构">
+    </label>
+    <label class="field">
+      <span class="field-label">标签（逗号分隔）</span>
+      <input type="text" id="edit-meta-tags" placeholder="例如：k8s, oom, cgroup">
+    </label>
+    <label class="field">
+      <span class="field-label">摘要</span>
+      <textarea id="edit-meta-summary" rows="3" placeholder="简明概括该文档或笔记的核心结论"></textarea>
+    </label>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn-primary">保存更新</button>
+    </form>
+  </dialog>
+
+  <dialog id="rebuild-dialog" closedby="any" aria-labelledby="rebuild-dialog-title">
+    <h1 id="rebuild-dialog-title">确认全量重建索引？</h1>
+    <p>将清空 SQLite 索引表并从 docs/ 与 notes/ 的规范 Markdown 原文完全重建，过程期间不影响原文与附图文件。</p>
+    <label class="checkbox-inline dialog-check">
+      <input type="checkbox" id="rebuild-use-llm-checkbox">
+      <span>重建时顺便调用 DeepSeek 更新摘要与同义词（较慢，离线自动跳过）</span>
+    </label>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn-primary">开始重建</button>
+    </form>
+  </dialog>
+
+  <dialog id="lightbox-dialog" closedby="any" aria-labelledby="lightbox-caption">
+    <div class="lightbox-body">
+      <img id="lightbox-img" alt="原图预览">
+      <p id="lightbox-caption" class="muted-meta"></p>
+    </div>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="close" class="btn-secondary" autofocus>关闭</button>
     </form>
   </dialog>
 

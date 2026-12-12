@@ -18,10 +18,15 @@
     tag: "",
     currentDoc: null,
     pendingDeleteDoc: null,
+    pendingEditDoc: null,
     wikiMode: "INDEX",
     topics: [],
     docs: [],
     opsBusy: false,
+    searchQuery: "",
+    searchExtra: "",
+    reqSeq: { search: 0, doc: 0, wiki: 0 },
+    aborts: { search: null, doc: null, wiki: null },
   };
 
   const els = {
@@ -48,6 +53,7 @@
     readerTitle: document.getElementById("reader-title"),
     readerMeta: document.getElementById("reader-meta"),
     readerTabs: document.getElementById("reader-tabs"),
+    openEditMetaBtn: document.getElementById("open-edit-meta-btn"),
     readerAppendNoteBtn: document.getElementById("reader-append-note-btn"),
     openDeleteBtn: document.getElementById("open-delete-btn"),
     tablist: document.querySelector("#reader-tabs .tablist"),
@@ -71,6 +77,7 @@
     noteContent: document.getElementById("note-content"),
     noteUseLlm: document.getElementById("note-use-llm"),
     existingNotesList: document.getElementById("existing-notes-list"),
+    existingTopicsList: document.getElementById("existing-topics-list"),
     uploadDropzone: document.getElementById("upload-dropzone"),
     uploadInput: document.getElementById("upload-input"),
     uploadUseLlm: document.getElementById("upload-use-llm"),
@@ -78,7 +85,11 @@
     btnPrune: document.getElementById("btn-prune"),
     btnRebuild: document.getElementById("btn-rebuild"),
     btnDoctor: document.getElementById("btn-doctor"),
+    btnLint: document.getElementById("btn-lint"),
+    btnEnrich: document.getElementById("btn-enrich"),
     opsSummary: document.getElementById("ops-summary"),
+    opsCards: document.getElementById("ops-cards"),
+    opsRawDetails: document.getElementById("ops-raw-details"),
     opsOutput: document.getElementById("ops-output"),
     termsForm: document.getElementById("terms-form"),
     termsInput: document.getElementById("terms-input"),
@@ -91,6 +102,16 @@
     deleteDialog: document.getElementById("delete-dialog"),
     deleteDialogDesc: document.getElementById("delete-dialog-desc"),
     deleteFilesCheckbox: document.getElementById("delete-files-checkbox"),
+    editMetaDialog: document.getElementById("edit-meta-dialog"),
+    editMetaDesc: document.getElementById("edit-meta-desc"),
+    editMetaTopic: document.getElementById("edit-meta-topic"),
+    editMetaTags: document.getElementById("edit-meta-tags"),
+    editMetaSummary: document.getElementById("edit-meta-summary"),
+    rebuildDialog: document.getElementById("rebuild-dialog"),
+    rebuildUseLlmCheckbox: document.getElementById("rebuild-use-llm-checkbox"),
+    lightboxDialog: document.getElementById("lightbox-dialog"),
+    lightboxImg: document.getElementById("lightbox-img"),
+    lightboxCaption: document.getElementById("lightbox-caption"),
   };
 
   function setStatus(message, kind = "info") {
@@ -142,7 +163,7 @@
         const label = match[2];
         const href = match[3];
         const isAllowedHref =
-          href.startsWith("/") ||
+          (href.startsWith("/") && !href.startsWith("//")) ||
           href.startsWith("#") ||
           href.startsWith("./") ||
           href.startsWith("../docs/") ||
@@ -175,6 +196,27 @@
     return "/api/assets/" + stripped.split("/").map(encodeURIComponent).join("/");
   }
 
+  function openLightbox(url, captionText) {
+    if (!url || !els.lightboxDialog) return;
+    els.lightboxImg.src = url;
+    els.lightboxImg.alt = captionText || "原图预览";
+    els.lightboxCaption.textContent = captionText || "";
+    els.lightboxDialog.showModal();
+  }
+
+  function makeImageZoomable(imgEl, url, captionText) {
+    imgEl.tabIndex = 0;
+    imgEl.setAttribute("role", "button");
+    imgEl.title = "点击放大查看原图";
+    imgEl.addEventListener("click", () => openLightbox(url, captionText));
+    imgEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openLightbox(url, captionText);
+      }
+    });
+  }
+
   function renderMarkdownToElement(container, markdown) {
     const frag = document.createDocumentFragment();
     const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
@@ -204,12 +246,41 @@
           codeLines.push(lines[i]);
           i += 1;
         }
+        const codeText = codeLines.join("\n");
+        const blockWrap = document.createElement("div");
+        blockWrap.className = "code-block";
+
+        const headerBar = document.createElement("div");
+        headerBar.className = "code-header";
+        const langEl = document.createElement("span");
+        langEl.className = "code-lang";
+        langEl.textContent = lang || "code";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn-copy-code";
+        copyBtn.textContent = "复制代码";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(codeText);
+            }
+            copyBtn.textContent = "已复制";
+            setTimeout(() => {
+              copyBtn.textContent = "复制代码";
+            }, 1500);
+          } catch (_) {
+            setStatus("当前浏览器上下文限制剪贴板访问，请手动复制。", "info");
+          }
+        });
+        headerBar.append(langEl, copyBtn);
+
         const pre = document.createElement("pre");
         const code = document.createElement("code");
         if (lang) code.dataset.lang = lang;
-        code.textContent = codeLines.join("\n");
+        code.textContent = codeText;
         pre.appendChild(code);
-        frag.appendChild(pre);
+        blockWrap.append(headerBar, pre);
+        frag.appendChild(blockWrap);
         continue;
       }
 
@@ -239,6 +310,7 @@
           img.src = url;
           img.alt = imgMatch[1] || "文档附图";
           img.loading = "lazy";
+          makeImageZoomable(img, url, imgMatch[1] || "文档附图");
           figure.appendChild(img);
           if (imgMatch[1]) {
             const cap = document.createElement("figcaption");
@@ -285,6 +357,8 @@
           return cells;
         };
 
+        const tableWrap = document.createElement("div");
+        tableWrap.className = "table-wrap";
         const table = document.createElement("table");
         const thead = document.createElement("thead");
         const headTr = document.createElement("tr");
@@ -309,7 +383,8 @@
           i += 1;
         }
         table.appendChild(tbody);
-        frag.appendChild(table);
+        tableWrap.appendChild(table);
+        frag.appendChild(tableWrap);
         continue;
       }
 
@@ -356,10 +431,16 @@
         lines[i].trim() &&
         !/^(#{1,6})\s+/.test(lines[i]) &&
         !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
+        !/^\s*---+\s*$/.test(lines[i]) &&
         !/^\s*[-*]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i]) &&
         !/^\s*>/.test(lines[i]) &&
-        !/^\s*!\[/.test(lines[i])
+        !/^\s*!\[/.test(lines[i]) &&
+        !(
+          lines[i].includes("|") &&
+          i + 1 < lines.length &&
+          /^\s*\|?[\s:\-]+\|[\s:\-|]*$/.test(lines[i + 1])
+        )
       ) {
         paraLines.push(lines[i]);
         i += 1;
@@ -370,6 +451,20 @@
     }
 
     container.replaceChildren(frag);
+  }
+
+  function syncUrlHash() {
+    const params = new URLSearchParams();
+    params.set("view", state.view);
+    if (state.view === "search" && state.currentDoc && state.currentDoc.doc_id) {
+      params.set("doc", state.currentDoc.doc_id);
+    }
+    const targetHash = `#${params.toString()}`;
+    if (window.location.hash !== targetHash) {
+      try {
+        history.replaceState(null, "", targetHash);
+      } catch (_) {}
+    }
   }
 
   function switchView(viewName) {
@@ -385,6 +480,7 @@
     for (const [key, section] of Object.entries(els.views)) {
       section.hidden = key !== viewName;
     }
+    syncUrlHash();
     if (viewName === "wiki") {
       loadWiki();
     }
@@ -414,6 +510,7 @@
     }
     if (els.tablist) {
       els.tablist.addEventListener("keydown", (e) => {
+        if ("focusGroup" in HTMLElement.prototype || e.defaultPrevented) return;
         const idx = els.tabButtons.indexOf(document.activeElement);
         if (idx === -1) return;
         let nextIdx = -1;
@@ -455,14 +552,22 @@
     renderFilterList(els.tagList, topicsData.tags || [], "tag", state.tag);
     els.clearFiltersBtn.hidden = !(state.topic || state.tag || state.scope !== "all");
 
-    // Populate Wiki topic selector
+    // Populate Wiki topic selector and shared topic datalist
     const currentTopicVal = els.wikiTopicSelect.value;
     els.wikiTopicSelect.replaceChildren();
+    if (els.existingTopicsList) {
+      els.existingTopicsList.replaceChildren();
+    }
     for (const t of state.topics) {
       const opt = document.createElement("option");
       opt.value = t.topic;
       opt.textContent = `${t.topic}（${t.doc_count}）`;
       els.wikiTopicSelect.appendChild(opt);
+      if (els.existingTopicsList) {
+        const dataOpt = document.createElement("option");
+        dataOpt.value = t.topic;
+        els.existingTopicsList.appendChild(dataOpt);
+      }
     }
     if (currentTopicVal && state.topics.some((t) => t.topic === currentTopicVal)) {
       els.wikiTopicSelect.value = currentTopicVal;
@@ -530,6 +635,58 @@
     }
   }
 
+  function buildHighlightNeedles() {
+    const raw = `${state.searchQuery || ""} ${state.searchExtra || ""}`;
+    const parts = raw
+      .split(/[\s,，;；]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+    const seen = new Set();
+    const out = [];
+    for (const p of parts) {
+      const low = p.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        out.push(low);
+      }
+    }
+    out.sort((a, b) => b.length - a.length);
+    return out;
+  }
+
+  function appendHighlightedText(parent, text, needles) {
+    const str = String(text || "");
+    if (!str || !needles.length) {
+      parent.appendChild(document.createTextNode(str));
+      return;
+    }
+    const lower = str.toLowerCase();
+    let cursor = 0;
+    while (cursor < str.length) {
+      let bestPos = -1;
+      let bestLen = 0;
+      for (const needle of needles) {
+        const idx = lower.indexOf(needle, cursor);
+        if (idx !== -1 && (bestPos === -1 || idx < bestPos || (idx === bestPos && needle.length > bestLen))) {
+          bestPos = idx;
+          bestLen = needle.length;
+        }
+      }
+      if (bestPos === -1) {
+        parent.appendChild(document.createTextNode(str.slice(cursor)));
+        break;
+      }
+      if (bestPos > cursor) {
+        parent.appendChild(document.createTextNode(str.slice(cursor, bestPos)));
+      }
+      const mark = document.createElement("mark");
+      mark.className = "search-mark";
+      mark.textContent = str.slice(bestPos, bestPos + bestLen);
+      parent.appendChild(mark);
+      cursor = bestPos + bestLen;
+    }
+  }
+
   function renderResultsList(items, isSearchResult) {
     els.resultsList.replaceChildren();
     if (!items.length) {
@@ -542,6 +699,7 @@
       return;
     }
 
+    const needles = isSearchResult ? buildHighlightNeedles() : [];
     for (const item of items) {
       const li = document.createElement("li");
       const btn = document.createElement("button");
@@ -554,7 +712,7 @@
 
       const titleEl = document.createElement("strong");
       titleEl.className = "result-title";
-      titleEl.textContent = item.title;
+      appendHighlightedText(titleEl, item.title, needles);
 
       const metaParts = [item.is_note ? "笔记" : (item.source_type || "文档").toUpperCase(), item.topic];
       if (item.section_path) metaParts.push(item.section_path);
@@ -569,7 +727,7 @@
 
       const excerptEl = document.createElement("span");
       excerptEl.className = "result-snippet";
-      excerptEl.textContent = item.snippet || item.summary || "";
+      appendHighlightedText(excerptEl, item.snippet || item.summary || "", needles);
 
       const channels = Array.isArray(item.matched_channels) ? item.matched_channels : [];
       if (channels.length || item.reranked) {
@@ -599,53 +757,83 @@
   }
 
   async function runSearchOrBrowse() {
+    const seq = ++state.reqSeq.search;
+    if (state.aborts.search) state.aborts.search.abort();
+    const ctrl = new AbortController();
+    state.aborts.search = ctrl;
+
     const query = els.searchQuery.value.trim();
+    const extra = els.searchExtra.value.trim();
+    state.searchQuery = query;
+    state.searchExtra = extra;
+
     const params = new URLSearchParams();
     if (state.topic) params.set("topic", state.topic);
     if (state.tag) params.set("tag", state.tag);
     if (state.scope === "notes") params.set("only_notes", "true");
 
-    if (!query) {
-      const data = await apiFetch(`/api/docs?${params.toString()}`);
-      els.resultsHeading.textContent = "条目浏览";
-      els.resultsMeta.textContent = `共 ${data.total} 条`;
-      renderResultsList(data.items || [], false);
-      return;
-    }
+    try {
+      if (!query) {
+        const data = await apiFetch(`/api/docs?${params.toString()}`, { signal: ctrl.signal });
+        if (seq !== state.reqSeq.search) return;
+        els.resultsHeading.textContent = "条目浏览";
+        els.resultsMeta.textContent = `共 ${data.total} 条`;
+        renderResultsList(data.items || [], false);
+        return;
+      }
 
-    params.set("q", query);
-    const extra = els.searchExtra.value.trim();
-    if (extra) params.set("extra", extra);
-    params.set("rerank", els.searchRerank.checked ? "true" : "false");
+      params.set("q", query);
+      if (extra) params.set("extra", extra);
+      params.set("rerank", els.searchRerank.checked ? "true" : "false");
 
-    const data = await apiFetch(`/api/search?${params.toString()}`);
-    els.resultsHeading.textContent = "检索结果";
-    const expandedInfo =
-      data.auto_expanded_terms && data.auto_expanded_terms.length
-        ? ` · 自动扩词：${data.auto_expanded_terms.join(", ")}`
-        : "";
-    els.resultsMeta.textContent = `${data.total_hits} 条命中 · ${data.elapsed_ms} ms${expandedInfo}`;
-    renderResultsList(data.hits || [], true);
+      const data = await apiFetch(`/api/search?${params.toString()}`, { signal: ctrl.signal });
+      if (seq !== state.reqSeq.search) return;
+      els.resultsHeading.textContent = "检索结果";
+      const expandedInfo =
+        data.auto_expanded_terms && data.auto_expanded_terms.length
+          ? ` · 自动扩词：${data.auto_expanded_terms.join(", ")}`
+          : "";
+      els.resultsMeta.textContent = `${data.total_hits} 条命中 · ${data.elapsed_ms} ms${expandedInfo}`;
+      renderResultsList(data.hits || [], true);
 
-    if (data.hits && data.hits.length && (!state.currentDoc || !data.hits.some((h) => h.doc_id === state.currentDoc.doc_id))) {
-      openDocument(data.hits[0].doc_id, data.hits[0].section_path || null);
+      if (data.hits && data.hits.length && (!state.currentDoc || !data.hits.some((h) => h.doc_id === state.currentDoc.doc_id))) {
+        openDocument(data.hits[0].doc_id, data.hits[0].section_path || null);
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
     }
   }
 
   async function openDocument(docId, section = null) {
+    const seq = ++state.reqSeq.doc;
+    if (state.aborts.doc) state.aborts.doc.abort();
+    const ctrl = new AbortController();
+    state.aborts.doc = ctrl;
+
     const params = new URLSearchParams();
     if (section && section !== "正文") {
       params.set("section", section);
     }
     const qs = params.toString();
     const url = `/api/doc/${encodeURIComponent(docId)}${qs ? `?${qs}` : ""}`;
-    const doc = await apiFetch(url);
+
+    let doc;
+    try {
+      doc = await apiFetch(url, { signal: ctrl.signal });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
+    }
+    if (seq !== state.reqSeq.doc) return;
+
     state.currentDoc = doc;
 
     els.readerTitle.textContent = doc.title;
     const tagsStr = doc.tags && doc.tags.length ? ` · 标签: ${doc.tags.join(", ")}` : "";
     els.readerMeta.textContent = `ID: ${doc.doc_id} · 主题: ${doc.topic} · 路径: ${doc.md_path}${tagsStr}`;
     els.readerTabs.hidden = false;
+    els.openEditMetaBtn.hidden = false;
     els.readerAppendNoteBtn.hidden = !doc.is_note;
     els.openDeleteBtn.hidden = false;
 
@@ -660,6 +848,7 @@
     renderSectionsList(doc);
     renderAssetsGallery(doc);
     selectReaderTab(els.tabButtons[0]);
+    syncUrlHash();
 
     // Highlight active result card
     for (const btn of els.resultsList.querySelectorAll(".result-card")) {
@@ -707,10 +896,12 @@
       fig.className = "asset-card";
       const img = document.createElement("img");
       img.src = url;
-      img.alt = `${doc.title} 附图 ${idx + 1}`;
+      const capText = (doc.assets && doc.assets[idx]) || `附图 ${idx + 1}`;
+      img.alt = `${doc.title} ${capText}`;
       img.loading = "lazy";
+      makeImageZoomable(img, url, capText);
       const cap = document.createElement("figcaption");
-      cap.textContent = (doc.assets && doc.assets[idx]) || `附图 ${idx + 1}`;
+      cap.textContent = capText;
       fig.append(img, cap);
       els.assetsGallery.appendChild(fig);
     });
@@ -725,6 +916,11 @@
   }
 
   async function loadWiki(topicOverride = null) {
+    const seq = ++state.reqSeq.wiki;
+    if (state.aborts.wiki) state.aborts.wiki.abort();
+    const ctrl = new AbortController();
+    state.aborts.wiki = ctrl;
+
     let topicParam = "";
     if (topicOverride) {
       topicParam = topicOverride;
@@ -734,8 +930,14 @@
       topicParam = els.wikiTopicSelect.value || "";
     }
     const qs = topicParam ? `?topic=${encodeURIComponent(topicParam)}` : "";
-    const data = await apiFetch(`/api/wiki${qs}`);
-    renderMarkdownToElement(els.wikiMarkdown, data.content || "");
+    try {
+      const data = await apiFetch(`/api/wiki${qs}`, { signal: ctrl.signal });
+      if (seq !== state.reqSeq.wiki) return;
+      renderMarkdownToElement(els.wikiMarkdown, data.content || "");
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
+    }
   }
 
   function setOpsBusy(busy) {
@@ -745,6 +947,8 @@
       els.btnPrune,
       els.btnRebuild,
       els.btnDoctor,
+      els.btnLint,
+      els.btnEnrich,
       els.btnClearFailures,
       els.btnAddTerms,
     ];
@@ -756,18 +960,106 @@
     }
   }
 
-  function setOpsResult(summaryText, detailObjOrText, kind = "ok") {
+  function makeOpsCard(label, value, status = "ok", hint = "") {
+    const card = document.createElement("div");
+    card.className = `ops-card ops-card-${status}`;
+    const titleEl = document.createElement("span");
+    titleEl.className = "ops-card-label";
+    titleEl.textContent = label;
+    const valEl = document.createElement("strong");
+    valEl.className = "ops-card-value";
+    valEl.textContent = value;
+    card.append(titleEl, valEl);
+    if (hint) {
+      const hintEl = document.createElement("span");
+      hintEl.className = "ops-card-hint";
+      hintEl.textContent = hint;
+      card.appendChild(hintEl);
+    }
+    return card;
+  }
+
+  function renderOpsCards(actionKey, data) {
+    if (!els.opsCards) return;
+    els.opsCards.replaceChildren();
+    if (!data || typeof data !== "object") {
+      els.opsCards.hidden = true;
+      return;
+    }
+    const cards = [];
+    if (actionKey === "doctor") {
+      cards.push(
+        makeOpsCard(
+          "SQLite 完整性",
+          data.db_integrity_ok ? "通过" : "异常",
+          data.db_integrity_ok ? "ok" : "err",
+          `SQLite ${data.sqlite_version || ""}`
+        ),
+        makeOpsCard(
+          "分词引擎",
+          data.uses_jieba ? "jieba 分词" : "内置零依赖分词",
+          "ok",
+          `Python ${data.python_version || ""}`
+        ),
+        makeOpsCard(
+          "内网模型",
+          data.llm_ping_ok === true
+            ? `在线（${data.llm_model}）`
+            : data.llm_configured
+              ? "配置异常/离线"
+              : "未配置（纯词法模式）",
+          data.llm_ping_ok === true ? "ok" : data.llm_configured ? "warn" : "ok",
+          data.llm_ping_message || ""
+        )
+      );
+    } else if (actionKey === "lint") {
+      const s = data.summary || {};
+      cards.push(
+        makeOpsCard("扫描条目", String(s.total_entries ?? 0), "ok"),
+        makeOpsCard("严重错误", String(s.errors ?? 0), (s.errors ?? 0) > 0 ? "err" : "ok"),
+        makeOpsCard("警告项", String(s.warnings ?? 0), (s.warnings ?? 0) > 0 ? "warn" : "ok"),
+        makeOpsCard("待语义补全", String(s.fallback_entries ?? 0), (s.fallback_entries ?? 0) > 0 ? "warn" : "ok")
+      );
+      for (const issue of (data.issues || []).slice(0, 6)) {
+        const sev = issue.severity === "error" ? "err" : issue.severity === "warning" ? "warn" : "ok";
+        cards.push(makeOpsCard(issue.code || "检查项", issue.message || "", sev, issue.path || issue.doc_id || ""));
+      }
+    } else if (actionKey === "enrich") {
+      cards.push(
+        makeOpsCard("模型状态", data.llm_available ? "在线" : "未配置/离线", data.llm_available ? "ok" : "warn"),
+        makeOpsCard("已补全条目", String(data.enriched ?? 0), "ok"),
+        makeOpsCard("跳过", String(data.skipped ?? 0), "ok"),
+        makeOpsCard("失败", String(data.failed ?? 0), (data.failed ?? 0) > 0 ? "err" : "ok")
+      );
+    } else if (actionKey === "ingest") {
+      cards.push(
+        makeOpsCard("扫描文件", String(data.scanned ?? 0), "ok"),
+        makeOpsCard("新增/更新", String(data.ingested ?? 0), "ok"),
+        makeOpsCard("跳过未改", String(data.skipped ?? 0), "ok"),
+        makeOpsCard("失败", String(data.failed ?? 0), (data.failed ?? 0) > 0 ? "err" : "ok")
+      );
+    }
+    if (cards.length) {
+      els.opsCards.replaceChildren(...cards);
+      els.opsCards.hidden = false;
+    } else {
+      els.opsCards.hidden = true;
+    }
+  }
+
+  function setOpsResult(summaryText, detailObjOrText, kind = "ok", actionKey = "") {
     els.opsSummary.textContent = summaryText;
     els.opsSummary.dataset.kind = kind;
     els.opsSummary.hidden = false;
+    renderOpsCards(actionKey, typeof detailObjOrText === "object" ? detailObjOrText : null);
     if (detailObjOrText !== undefined && detailObjOrText !== null && detailObjOrText !== "") {
-      els.opsOutput.hidden = false;
+      els.opsRawDetails.hidden = false;
       els.opsOutput.textContent =
         typeof detailObjOrText === "string"
           ? detailObjOrText
           : JSON.stringify(detailObjOrText, null, 2);
     } else {
-      els.opsOutput.hidden = true;
+      els.opsRawDetails.hidden = true;
       els.opsOutput.textContent = "";
     }
   }
@@ -796,6 +1088,16 @@
       }
       const vecText = data.embedding_enabled ? "已启用" : "未启用";
       return `系统自检结论：数据库完整性${dbText} · ${tokText} · 模型${llmText} · 向量检索${vecText}。`;
+    }
+    if (actionKey === "lint") {
+      const s = data.summary || {};
+      return `知识库体检完成：共扫描 ${s.total_entries ?? 0} 条，发现 ${s.errors ?? 0} 个错误、${s.warnings ?? 0} 个警告、${s.fallback_entries ?? 0} 条待语义补全。`;
+    }
+    if (actionKey === "enrich") {
+      if (!data.llm_available) {
+        return data.message || "内网模型当前未配置或离线，暂未补全离线条目。";
+      }
+      return `离线语义补全完成：共补全 ${data.enriched ?? 0} 条，跳过 ${data.skipped ?? 0} 条，失败 ${data.failed ?? 0} 条。`;
     }
     if (actionKey === "clear-failures") {
       return `已清空 ${data.cleared ?? 0} 条解析失败记录。`;
@@ -856,21 +1158,24 @@
     }
   }
 
+  function attachLightDismissFallback(dialog) {
+    if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
+    const outside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (e) => {
+      pressedOutside = outside(e);
+    });
+    dialog.addEventListener("pointerup", (e) => {
+      if (pressedOutside && outside(e)) dialog.close();
+    });
+  }
+
   function initDeleteDialog() {
     const dialog = els.deleteDialog;
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
-      const outside = (e) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      dialog.addEventListener("pointerdown", (e) => {
-        pressedOutside = outside(e);
-      });
-      dialog.addEventListener("pointerup", (e) => {
-        if (pressedOutside && outside(e)) dialog.close();
-      });
-    }
+    attachLightDismissFallback(dialog);
 
     els.openDeleteBtn.addEventListener("click", () => {
       if (!state.currentDoc) return;
@@ -897,14 +1202,67 @@
         els.readerTitle.textContent = "在左侧选择一条记录开始精读";
         els.readerMeta.textContent = "";
         els.readerTabs.hidden = true;
+        els.openEditMetaBtn.hidden = true;
         els.readerAppendNoteBtn.hidden = true;
         els.openDeleteBtn.hidden = true;
+        syncUrlHash();
         setStatus(`已删除《${target.title}》。`, "ok");
         await refreshStatusAndFilters();
         await runSearchOrBrowse();
       } catch (err) {
         setStatus(err.message, "error");
       }
+    });
+  }
+
+  function initEditMetaDialog() {
+    const dialog = els.editMetaDialog;
+    attachLightDismissFallback(dialog);
+
+    els.openEditMetaBtn.addEventListener("click", () => {
+      if (!state.currentDoc) return;
+      state.pendingEditDoc = state.currentDoc;
+      els.editMetaDesc.textContent = `条目《${state.currentDoc.title}》（${state.currentDoc.doc_id}）`;
+      els.editMetaTopic.value = state.currentDoc.topic || "";
+      els.editMetaTags.value = Array.isArray(state.currentDoc.tags)
+        ? state.currentDoc.tags.join(", ")
+        : "";
+      els.editMetaSummary.value = state.currentDoc.summary || "";
+      dialog.showModal();
+    });
+
+    dialog.addEventListener("close", async () => {
+      const action = dialog.returnValue;
+      dialog.returnValue = "";
+      const target = state.pendingEditDoc;
+      state.pendingEditDoc = null;
+      if (action !== "confirm" || !target) return;
+
+      try {
+        const res = await apiFetch(`/api/doc/${encodeURIComponent(target.doc_id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            topic: els.editMetaTopic.value.trim(),
+            tags: els.editMetaTags.value,
+            summary: els.editMetaSummary.value.trim(),
+          }),
+        });
+        setStatus(`已更新《${res.title}》的分类与标签（主题：${res.topic}）。`, "ok");
+        await refreshStatusAndFilters();
+        await runSearchOrBrowse();
+        await openDocument(res.doc_id);
+      } catch (err) {
+        setStatus(err.message, "error");
+      }
+    });
+  }
+
+  function initLightboxDialog() {
+    const dialog = els.lightboxDialog;
+    attachLightDismissFallback(dialog);
+    dialog.addEventListener("close", () => {
+      dialog.returnValue = "";
     });
   }
 
@@ -1149,12 +1507,12 @@
       try {
         const data = await fn();
         const summaryText = formatOpsSummary(actionKey, data);
-        setOpsResult(summaryText, data, "ok");
+        setOpsResult(summaryText, data, "ok", actionKey);
         setStatus(`${label}完成。`, "ok");
         await refreshStatusAndFilters();
         await runSearchOrBrowse();
       } catch (err) {
-        setOpsResult(`${label}失败：${err.message}`, "", "error");
+        setOpsResult(`${label}失败：${err.message}`, "", "error", actionKey);
         setStatus(err.message, "error");
       } finally {
         setOpsBusy(false);
@@ -1173,17 +1531,47 @@
     els.btnPrune.addEventListener("click", () =>
       runOpsAction("prune", "清理失效记录", () => apiFetch("/api/prune", { method: "POST" }))
     );
-    els.btnRebuild.addEventListener("click", () =>
+
+    attachLightDismissFallback(els.rebuildDialog);
+    els.btnRebuild.addEventListener("click", () => {
+      if (state.opsBusy || !els.rebuildDialog) return;
+      els.rebuildUseLlmCheckbox.checked = false;
+      els.rebuildDialog.showModal();
+    });
+    els.rebuildDialog.addEventListener("close", () => {
+      const action = els.rebuildDialog.returnValue;
+      els.rebuildDialog.returnValue = "";
+      if (action !== "confirm") return;
+      const useLlm = Boolean(els.rebuildUseLlmCheckbox.checked);
       runOpsAction("rebuild", "全量重建索引", () =>
         apiFetch("/api/rebuild", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ use_llm: false }),
+          body: JSON.stringify({ use_llm: useLlm }),
+        })
+      );
+    });
+
+    els.btnDoctor.addEventListener("click", () =>
+      runOpsAction("doctor", "系统自检 (Doctor)", () => apiFetch("/api/doctor?check_llm=true"))
+    );
+    els.btnLint.addEventListener("click", () =>
+      runOpsAction("lint", "知识库体检 (Lint)", () =>
+        apiFetch("/api/lint", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ with_llm: false }),
         })
       )
     );
-    els.btnDoctor.addEventListener("click", () =>
-      runOpsAction("doctor", "系统自检 (Doctor)", () => apiFetch("/api/doctor?check_llm=true"))
+    els.btnEnrich.addEventListener("click", () =>
+      runOpsAction("enrich", "补全离线语义 (Enrich)", () =>
+        apiFetch("/api/enrich", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ only_fallback: true }),
+        })
+      )
     );
     els.btnClearFailures.addEventListener("click", () =>
       runOpsAction("clear-failures", "清空失败记录", () => apiFetch("/api/clear-failures", { method: "POST" }))
@@ -1215,7 +1603,7 @@
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (active && active.isContentEditable)) {
         return;
       }
-      if (els.deleteDialog && els.deleteDialog.open) return;
+      if (document.querySelector("dialog[open]")) return;
       e.preventDefault();
       if (state.view !== "search") {
         switchView("search");
@@ -1225,14 +1613,36 @@
     });
   }
 
+  async function applyHashState() {
+    const raw = window.location.hash.replace(/^#/, "");
+    if (!raw || !raw.includes("=")) return;
+    const params = new URLSearchParams(raw);
+    const view = params.get("view");
+    const docId = params.get("doc");
+    if (view && els.views[view]) {
+      switchView(view);
+    }
+    if (docId) {
+      try {
+        await openDocument(docId);
+      } catch (_) {}
+    }
+  }
+
   async function bootstrap() {
     initThemeControls();
     initReaderTabs();
     initDeleteDialog();
+    initEditMetaDialog();
+    initLightboxDialog();
     bindEvents();
+    window.addEventListener("hashchange", () => {
+      applyHashState();
+    });
     try {
       await refreshStatusAndFilters();
       await runSearchOrBrowse();
+      await applyHashState();
     } catch (err) {
       setStatus(`初始化失败：${err.message}`, "error");
     }
