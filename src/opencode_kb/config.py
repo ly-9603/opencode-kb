@@ -6,6 +6,8 @@ import math
 import os
 import re
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +96,7 @@ class WebConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8182, ge=1, le=65535)
     max_upload_mb: int = Field(default=50, ge=1)
+    allowed_ingest_roots: list[str] = Field(default_factory=list)
 
 
 class KBConfig(BaseModel):
@@ -171,13 +174,20 @@ def _parse_bool(value: str) -> bool:
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write binary payload atomically via a sibling temp file and os.replace."""
+    """Write binary payload atomically via a short sibling temp file and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+    tmp_name = f".kb.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     tmp_path = path.parent / tmp_name
     try:
         tmp_path.write_bytes(data)
-        os.replace(tmp_path, path)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         try:
             if tmp_path.exists():
@@ -219,7 +229,13 @@ def load_config(
     if effective_root_raw is not None:
         resolved_root = Path(effective_root_raw).expanduser().resolve()
     elif yaml_data.get("kb_root"):
-        resolved_root = Path(str(yaml_data["kb_root"])).expanduser().resolve()
+        yaml_root_p = Path(str(yaml_data["kb_root"])).expanduser()
+        if not yaml_root_p.is_absolute() and candidate_cfg is not None:
+            resolved_root = (candidate_cfg.parent / yaml_root_p).resolve()
+        else:
+            resolved_root = yaml_root_p.resolve()
+    elif config_path is not None and candidate_cfg is not None:
+        resolved_root = candidate_cfg.parent
     else:
         resolved_root = Path("./kb-data").resolve()
 
@@ -276,7 +292,7 @@ def load_config(
     return cfg
 
 
-def safe_slug(text: str, max_len: int = 80) -> str:
+def safe_slug(text: str, max_len: int = 80, max_bytes: int = 160) -> str:
     """Create a Windows/Linux-safe filename slug preserving CJK and ASCII alphanumerics."""
     cleaned = text.strip()
     cleaned = _WIN_FORBIDDEN_RE.sub("-", cleaned)
@@ -285,6 +301,10 @@ def safe_slug(text: str, max_len: int = 80) -> str:
     cleaned = cleaned.strip("._- ")
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip("._- ")
+    if max_bytes > 0:
+        while cleaned and len(cleaned.encode("utf-8")) > max_bytes:
+            cleaned = cleaned[:-1]
+        cleaned = cleaned.rstrip("._- ")
     if not cleaned:
         return "untitled"
     stem = cleaned.split(".", 1)[0].upper()

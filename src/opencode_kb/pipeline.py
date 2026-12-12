@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import logging
 import platform
 import re
 import shutil
 import sqlite3
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +36,32 @@ from opencode_kb.wiki import WikiManager
 logger = logging.getLogger(__name__)
 
 _SKIP_DIR_NAMES = frozenset({".kb", ".git", "__pycache__", "node_modules", ".venv", "venv", "wiki", "assets"})
-_HEADING_LINE_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+_SKIP_ROOT_FILES = frozenset({"kb_config.yaml", "kb_config.yml", "opencode.json"})
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+_MD_ASSET_LINK_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+
+
+def _coerce_str_list(value: Any) -> list[str]:
+    """Normalize YAML/LLM tag or synonym fields from string or sequence into a deduplicated list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；]+", value)
+        raw_items = [p.strip() for p in parts]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = [str(item).strip() for item in value]
+    else:
+        raw_items = [str(value).strip()]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
 
 
 class UploadTooLargeError(ValueError):
@@ -168,7 +194,9 @@ class KnowledgeBaseService:
                 "page_num": ch.page_num,
                 "content": ch.content,
                 "section_tok": self.tokenizer.tokenize_for_index(ch.section_path),
-                "content_tok": self.tokenizer.tokenize_for_index(ch.content),
+                "content_tok": self.tokenizer.tokenize_for_index(
+                    f"{enrichment.title} {ch.section_path}\n{ch.content}"
+                ),
             }
             for ch in chunks
         ]
@@ -203,7 +231,7 @@ class KnowledgeBaseService:
         chunk_ids = self.storage.upsert_document(doc_record, chunk_rows, doc_tokens)
 
         if self.llm.is_embedding_available() and chunk_ids:
-            texts = [str(c["content"]) for c in chunk_rows]
+            texts = [f"[{enrichment.title} > {c['section_path']}]\n{c['content']}" for c in chunk_rows]
             vecs: list[list[float]] = []
             batch_size = 32
             for start in range(0, len(texts), batch_size):
@@ -221,16 +249,28 @@ class KnowledgeBaseService:
                 )
 
     def _collect_files(self, target: Path) -> list[Path]:
+        resolved_target = target.resolve()
         if target.is_file():
+            if resolved_target == self.config.config_file_path.resolve():
+                return []
             return [target] if target.suffix.lower() in SUPPORTED_EXTENSIONS else []
         if not target.is_dir():
             raise FileNotFoundError(f"找不到目标路径：{target}")
+
+        is_kb_root = resolved_target == self.config.kb_root.resolve()
+        skip_dirs = _SKIP_DIR_NAMES | ({"docs", "notes"} if is_kb_root else set())
+        cfg_resolved = self.config.config_file_path.resolve()
 
         collected: list[Path] = []
         for item in sorted(target.rglob("*")):
             if not item.is_file():
                 continue
-            if any(part in _SKIP_DIR_NAMES or part.startswith(".") for part in item.relative_to(target).parts[:-1]):
+            if item.resolve() == cfg_resolved:
+                continue
+            rel_parts = item.relative_to(target).parts
+            if is_kb_root and len(rel_parts) == 1 and item.name.lower() in _SKIP_ROOT_FILES:
+                continue
+            if any(part in skip_dirs or part.startswith(".") for part in rel_parts[:-1]):
                 continue
             if item.suffix.lower() in SUPPORTED_EXTENSIONS:
                 collected.append(item)
@@ -253,6 +293,19 @@ class KnowledgeBaseService:
             return True
         except ValueError:
             return False
+
+    def is_ingest_path_allowed_for_web(self, target_path: str | Path | None) -> tuple[bool, Path]:
+        """Check whether Web POST /api/ingest may access target_path."""
+        resolved = self._resolve_target_path(target_path)
+        allowed_roots = [self.config.kb_root]
+        for entry in self.config.web.allowed_ingest_roots:
+            raw_entry = str(entry).strip()
+            if raw_entry:
+                allowed_roots.append(Path(raw_entry).expanduser())
+        for root in allowed_roots:
+            if self._is_under_dir(resolved, root):
+                return True, resolved
+        return False, resolved
 
     def resolve_asset_path(self, rel_path: str) -> Path | None:
         """Safely resolve an extracted asset image path inside docs/assets/."""
@@ -298,8 +351,11 @@ class KnowledgeBaseService:
 
         with self._write_lock:
             self.init_workspace()
-            safe_name = f"{safe_slug(Path(clean_name).stem, max_len=80)}{ext}"
-            dest = self.config.raw_dir / safe_name
+            data_hash = hashlib.sha256(data).hexdigest()
+            stem = safe_slug(Path(clean_name).stem, max_len=70)
+            dest = self.config.raw_dir / f"{stem}{ext}"
+            if dest.exists() and not force and self._compute_sha256(dest) != data_hash:
+                dest = self.config.raw_dir / f"{stem}-{data_hash[:8]}{ext}"
             atomic_write_bytes(dest, data)
             result = self.ingest_path(target_path=dest, force=force, use_llm=use_llm)
             result["saved_raw_path"] = to_posix_rel(dest, self.config.kb_root)
@@ -322,171 +378,174 @@ class KnowledgeBaseService:
             skipped_count = 0
             errors: list[dict[str, str]] = []
 
-            for file_path in files:
-                source_rel = to_posix_rel(file_path, self.config.kb_root)
-                try:
-                    file_hash = self._compute_sha256(file_path)
-                    existing = self.storage.get_doc_by_source_path(source_rel)
-                    if existing is not None and existing["content_hash"] == file_hash and not force:
-                        skipped_count += 1
-                        continue
+            with self.storage.batch_transaction():
+                for file_path in files:
+                    source_rel = to_posix_rel(file_path, self.config.kb_root)
+                    try:
+                        file_hash = self._compute_sha256(file_path)
+                        existing = self.storage.get_doc_by_source_path(source_rel)
+                        if existing is not None and existing["content_hash"] == file_hash and not force:
+                            skipped_count += 1
+                            continue
 
-                    is_already_canonical = self._is_under_dir(file_path, self.config.docs_dir) or self._is_under_dir(
-                        file_path, self.config.notes_dir
-                    )
-                    is_note = self._is_under_dir(file_path, self.config.notes_dir)
+                        is_already_canonical = self._is_under_dir(
+                            file_path, self.config.docs_dir
+                        ) or self._is_under_dir(file_path, self.config.notes_dir)
+                        is_note = self._is_under_dir(file_path, self.config.notes_dir)
 
-                    doc_id = (
-                        existing["doc_id"]
-                        if existing is not None
-                        else self._deterministic_doc_id(file_path)
-                    )
-                    llm_for_parse = self.llm if use_llm else None
-                    parsed = parse_file(
-                        file_path=file_path,
-                        doc_id=doc_id,
-                        assets_root=self.config.assets_dir,
-                        config=self.config,
-                        llm=llm_for_parse,
-                    )
-
-                    fm = parsed.existing_frontmatter
-                    if fm.get("doc_id") and is_already_canonical:
-                        doc_id = str(fm["doc_id"])
-
-                    doc_assets_dir = self.config.assets_dir / doc_id
-                    if doc_assets_dir.is_dir() and self._is_under_dir(doc_assets_dir, self.config.assets_dir):
-                        expected_assets = {
-                            (self.config.kb_root / a).resolve()
-                            for a in parsed.assets
-                            if str(a).strip()
-                        }
-                        for asset_file in list(doc_assets_dir.rglob("*")):
-                            if asset_file.is_file() and asset_file.resolve() not in expected_assets:
-                                try:
-                                    asset_file.unlink()
-                                except OSError:
-                                    pass
-
-                    default_topic = str(fm.get("topic") or "未分类").strip() or "未分类"
-                    default_tags = [str(t).strip() for t in (fm.get("tags") or []) if str(t).strip()]
-
-                    has_prebuilt_enrichment = bool(fm.get("summary")) and (
-                        bool(fm.get("synonyms")) or bool(fm.get("hypothetical_questions"))
-                    )
-                    if has_prebuilt_enrichment and not force:
-                        enrichment = DocumentEnrichment(
-                            title=parsed.title,
-                            topic=default_topic,
-                            tags=default_tags,
-                            summary=str(fm.get("summary") or ""),
-                            synonyms=[str(x).strip() for x in (fm.get("synonyms") or []) if str(x).strip()],
-                            hypothetical_questions=[
-                                str(x).strip() for x in (fm.get("hypothetical_questions") or []) if str(x).strip()
-                            ],
+                        doc_id = (
+                            existing["doc_id"]
+                            if existing is not None
+                            else self._deterministic_doc_id(file_path)
                         )
-                    elif use_llm and self.config.llm.enable_enrichment and self.llm.is_available():
-                        existing_topics = [str(t["topic"]) for t in self.storage.list_topics()]
-                        enrichment = self.llm.enrich_document(
-                            title=parsed.title,
-                            content=parsed.markdown,
-                            existing_topics=existing_topics,
-                            default_topic=default_topic,
-                            default_tags=default_tags,
-                        )
-                        if fm.get("title"):
-                            enrichment.title = str(fm["title"]).strip()
-                        if fm.get("topic"):
-                            enrichment.topic = default_topic
-                        if default_tags:
-                            enrichment.tags = list(dict.fromkeys([*default_tags, *enrichment.tags]))
-                    else:
-                        enrichment = LLMClient.fallback_enrichment(
-                            title=parsed.title,
-                            content=parsed.markdown,
-                            default_topic=default_topic,
-                            default_tags=default_tags,
+                        llm_for_parse = self.llm if use_llm else None
+                        parsed = parse_file(
+                            file_path=file_path,
+                            doc_id=doc_id,
+                            assets_root=self.config.assets_dir,
+                            config=self.config,
+                            llm=llm_for_parse,
                         )
 
-                    now = utc_now_iso()
-                    if is_already_canonical and file_path.suffix.lower() in {".md", ".markdown"}:
-                        md_path = file_path
-                        md_rel_path = to_posix_rel(md_path, self.config.kb_root)
-                    else:
-                        topic_slug = safe_slug(enrichment.topic, max_len=60)
-                        md_path = self.config.docs_dir / topic_slug / f"{doc_id}.md"
-                        md_rel_path = to_posix_rel(md_path, self.config.kb_root)
+                        fm = parsed.existing_frontmatter
+                        if fm.get("doc_id") and is_already_canonical:
+                            doc_id = str(fm["doc_id"])
 
-                        if existing is not None and existing["md_path"] != md_rel_path:
-                            old_md = self.config.kb_root / existing["md_path"]
-                            if old_md.is_file() and self._is_under_dir(old_md, self.config.docs_dir):
-                                try:
-                                    old_md.unlink()
-                                except OSError:
-                                    pass
+                        doc_assets_dir = self.config.assets_dir / doc_id
+                        if doc_assets_dir.is_dir() and self._is_under_dir(
+                            doc_assets_dir, self.config.assets_dir
+                        ):
+                            expected_assets = {
+                                (self.config.kb_root / a).resolve()
+                                for a in parsed.assets
+                                if str(a).strip()
+                            }
+                            for asset_file in list(doc_assets_dir.rglob("*")):
+                                if asset_file.is_file() and asset_file.resolve() not in expected_assets:
+                                    try:
+                                        asset_file.unlink()
+                                    except OSError:
+                                        pass
 
-                        frontmatter = {
-                            "doc_id": doc_id,
-                            "title": enrichment.title,
-                            "topic": enrichment.topic,
-                            "tags": enrichment.tags,
-                            "summary": enrichment.summary,
-                            "synonyms": enrichment.synonyms,
-                            "hypothetical_questions": enrichment.hypothetical_questions,
-                            "source_path": source_rel,
-                            "source_type": parsed.source_type,
-                            "content_hash": file_hash,
-                            "page_count": parsed.page_count,
-                            "assets": parsed.assets,
-                            "is_note": False,
-                            "updated_at": now,
-                        }
-                        self._write_canonical_markdown(md_path, frontmatter, parsed.markdown)
+                        default_topic = str(fm.get("topic") or "未分类").strip() or "未分类"
+                        default_tags = _coerce_str_list(fm.get("tags"))
 
-                    effective_source_path = (
-                        str(fm.get("source_path") or source_rel).strip() or source_rel
-                        if (is_already_canonical and fm)
-                        else source_rel
-                    )
-                    effective_source_type = (
-                        str(fm.get("source_type") or parsed.source_type).strip() or parsed.source_type
-                        if (is_already_canonical and fm)
-                        else parsed.source_type
-                    )
-                    effective_page_count = (
-                        int(fm.get("page_count") or parsed.page_count)
-                        if (is_already_canonical and fm)
-                        else parsed.page_count
-                    )
-                    effective_is_note = (
-                        bool(fm.get("is_note", is_note))
-                        if (is_already_canonical and fm)
-                        else is_note
-                    )
+                        has_prebuilt_enrichment = bool(fm.get("summary")) and (
+                            bool(fm.get("synonyms")) or bool(fm.get("hypothetical_questions"))
+                        )
+                        if has_prebuilt_enrichment and not force:
+                            enrichment = DocumentEnrichment(
+                                title=parsed.title,
+                                topic=default_topic,
+                                tags=default_tags,
+                                summary=str(fm.get("summary") or ""),
+                                synonyms=_coerce_str_list(fm.get("synonyms")),
+                                hypothetical_questions=_coerce_str_list(
+                                    fm.get("hypothetical_questions")
+                                ),
+                            )
+                        elif use_llm and self.config.llm.enable_enrichment and self.llm.is_available():
+                            existing_topics = [str(t["topic"]) for t in self.storage.list_topics()]
+                            enrichment = self.llm.enrich_document(
+                                title=parsed.title,
+                                content=parsed.markdown,
+                                existing_topics=existing_topics,
+                                default_topic=default_topic,
+                                default_tags=default_tags,
+                            )
+                            if fm.get("title"):
+                                enrichment.title = str(fm["title"]).strip()
+                            if fm.get("topic"):
+                                enrichment.topic = default_topic
+                            if default_tags:
+                                enrichment.tags = list(dict.fromkeys([*default_tags, *enrichment.tags]))
+                        else:
+                            enrichment = LLMClient.fallback_enrichment(
+                                title=parsed.title,
+                                content=parsed.markdown,
+                                default_topic=default_topic,
+                                default_tags=default_tags,
+                            )
 
-                    self._index_canonical_document(
-                        doc_id=doc_id,
-                        source_path=effective_source_path,
-                        md_rel_path=md_rel_path,
-                        source_type=effective_source_type,
-                        content_hash=file_hash,
-                        enrichment=enrichment,
-                        body_markdown=parsed.markdown,
-                        page_count=effective_page_count,
-                        assets=parsed.assets,
-                        is_note=effective_is_note,
-                        created_at=(
-                            str(fm["created_at"])
-                            if (is_already_canonical and fm.get("created_at"))
-                            else None
-                        ),
-                        updated_at=now,
-                    )
-                    ingested_ids.append(doc_id)
-                except Exception as exc:
-                    logger.exception("Failed ingesting %s", file_path)
-                    self.storage.record_failure(source_rel, str(exc))
-                    errors.append({"source_path": source_rel, "error": str(exc)})
+                        now = utc_now_iso()
+                        if is_already_canonical and file_path.suffix.lower() in {".md", ".markdown"}:
+                            md_path = file_path
+                            md_rel_path = to_posix_rel(md_path, self.config.kb_root)
+                        else:
+                            topic_slug = safe_slug(enrichment.topic, max_len=60)
+                            md_path = self.config.docs_dir / topic_slug / f"{doc_id}.md"
+                            md_rel_path = to_posix_rel(md_path, self.config.kb_root)
+
+                            if existing is not None and existing["md_path"] != md_rel_path:
+                                old_md = self.config.kb_root / existing["md_path"]
+                                if old_md.is_file() and self._is_under_dir(old_md, self.config.docs_dir):
+                                    try:
+                                        old_md.unlink()
+                                    except OSError:
+                                        pass
+
+                            frontmatter = {
+                                "doc_id": doc_id,
+                                "title": enrichment.title,
+                                "topic": enrichment.topic,
+                                "tags": enrichment.tags,
+                                "summary": enrichment.summary,
+                                "synonyms": enrichment.synonyms,
+                                "hypothetical_questions": enrichment.hypothetical_questions,
+                                "source_path": source_rel,
+                                "source_type": parsed.source_type,
+                                "content_hash": file_hash,
+                                "page_count": parsed.page_count,
+                                "assets": parsed.assets,
+                                "is_note": False,
+                                "updated_at": now,
+                            }
+                            self._write_canonical_markdown(md_path, frontmatter, parsed.markdown)
+
+                        effective_source_path = (
+                            str(fm.get("source_path") or source_rel).strip() or source_rel
+                            if (is_already_canonical and fm)
+                            else source_rel
+                        )
+                        effective_source_type = (
+                            str(fm.get("source_type") or parsed.source_type).strip() or parsed.source_type
+                            if (is_already_canonical and fm)
+                            else parsed.source_type
+                        )
+                        effective_page_count = (
+                            int(fm.get("page_count") or parsed.page_count)
+                            if (is_already_canonical and fm)
+                            else parsed.page_count
+                        )
+                        effective_is_note = (
+                            bool(fm.get("is_note", is_note))
+                            if (is_already_canonical and fm)
+                            else is_note
+                        )
+
+                        self._index_canonical_document(
+                            doc_id=doc_id,
+                            source_path=effective_source_path,
+                            md_rel_path=md_rel_path,
+                            source_type=effective_source_type,
+                            content_hash=file_hash,
+                            enrichment=enrichment,
+                            body_markdown=parsed.markdown,
+                            page_count=effective_page_count,
+                            assets=parsed.assets,
+                            is_note=effective_is_note,
+                            created_at=(
+                                str(fm["created_at"])
+                                if (is_already_canonical and fm.get("created_at"))
+                                else None
+                            ),
+                            updated_at=now,
+                        )
+                        ingested_ids.append(doc_id)
+                    except Exception as exc:
+                        logger.exception("Failed ingesting %s", file_path)
+                        self.storage.record_failure(source_rel, str(exc))
+                        errors.append({"source_path": source_rel, "error": str(exc)})
 
             if ingested_ids:
                 self.storage.optimize()
@@ -527,8 +586,27 @@ class KnowledgeBaseService:
                 raise ValueError("笔记正文不能为空。")
             clean_tags = [t.strip() for t in (tags or []) if t.strip()]
 
-            doc_id = f"note-{safe_slug(clean_title, max_len=60)}"
-            existing = self.storage.get_doc(doc_id)
+            base_doc_id = f"note-{safe_slug(clean_title, max_len=60)}"
+            existing_by_title = self.storage.find_doc_flexible(clean_title, allow_fuzzy=False)
+            if (
+                existing_by_title is not None
+                and existing_by_title.get("is_note")
+                and str(existing_by_title.get("title") or "").strip() == clean_title
+            ):
+                doc_id = str(existing_by_title["doc_id"])
+                existing = existing_by_title
+            else:
+                candidate_doc = self.storage.get_doc(base_doc_id)
+                if (
+                    candidate_doc is None
+                    or str(candidate_doc.get("title") or "").strip() == clean_title
+                ):
+                    doc_id = base_doc_id
+                    existing = candidate_doc
+                else:
+                    disambig = hashlib.sha256(clean_title.encode("utf-8")).hexdigest()[:6]
+                    doc_id = f"{base_doc_id[:72]}-{disambig}"
+                    existing = self.storage.get_doc(doc_id)
             raw_topic = (topic or "").strip()
             if raw_topic:
                 clean_topic = raw_topic
@@ -918,12 +996,126 @@ class KnowledgeBaseService:
                 "custom_dict_path": str(self.config.custom_dict_path),
             }
 
+    def _cleanup_empty_dir(self, directory: Path, stop_root: Path) -> None:
+        if directory.resolve() == stop_root.resolve():
+            return
+        if self._is_under_dir(directory, stop_root) and directory.is_dir():
+            try:
+                if not any(directory.iterdir()):
+                    directory.rmdir()
+            except OSError:
+                pass
+
+    def update_doc_metadata(
+        self,
+        doc_id: str,
+        *,
+        topic: str | None = None,
+        tags: list[str] | None = None,
+        summary: str | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """Update topic, tags, summary, or title for an indexed document or note."""
+        with self._write_lock:
+            doc = self.storage.find_doc_flexible(doc_id, allow_fuzzy=False)
+            if doc is None:
+                return {"updated": False, "error": f"找不到条目：{doc_id}"}
+
+            resolved_id = str(doc["doc_id"])
+            old_md_rel = str(doc["md_path"])
+            old_md_path = self.config.kb_root / old_md_rel
+            if not old_md_path.is_file():
+                return {
+                    "updated": False,
+                    "error": f"索引存在但规范 Markdown 文件不存在：{old_md_rel}",
+                }
+
+            raw_md = read_text_smart(old_md_path)
+            fm, body = split_frontmatter(raw_md)
+            is_note = bool(doc["is_note"])
+
+            new_title = str(title).strip() if (title is not None and str(title).strip()) else str(doc["title"])
+            new_topic = str(topic).strip() if (topic is not None and str(topic).strip()) else str(doc["topic"])
+            new_tags = _coerce_str_list(tags) if tags is not None else _coerce_str_list(doc.get("tags"))
+            new_summary = str(summary).strip() if summary is not None else str(doc.get("summary") or "")
+            synonyms = _coerce_str_list(fm.get("synonyms")) or _coerce_str_list(doc.get("synonyms"))
+            questions = _coerce_str_list(fm.get("hypothetical_questions")) or (
+                [q.strip() for q in str(doc.get("hypothetical_questions") or "").split("|") if q.strip()]
+            )
+
+            base_dir = self.config.notes_dir if is_note else self.config.docs_dir
+            topic_slug = safe_slug(new_topic, max_len=60)
+            target_md_path = base_dir / topic_slug / old_md_path.name
+            new_md_rel = to_posix_rel(target_md_path, self.config.kb_root)
+            now = utc_now_iso()
+
+            updated_fm = dict(fm)
+            updated_fm.update(
+                {
+                    "doc_id": resolved_id,
+                    "title": new_title,
+                    "topic": new_topic,
+                    "tags": new_tags,
+                    "summary": new_summary,
+                    "synonyms": synonyms,
+                    "hypothetical_questions": questions,
+                    "source_path": new_md_rel if is_note else str(doc.get("source_path") or fm.get("source_path") or old_md_rel),
+                    "source_type": str(doc.get("source_type") or fm.get("source_type") or ("note" if is_note else "markdown")),
+                    "content_hash": str(doc.get("content_hash") or fm.get("content_hash") or ""),
+                    "page_count": int(doc.get("page_count") or fm.get("page_count") or 1),
+                    "assets": list(doc.get("assets") or _coerce_str_list(fm.get("assets"))),
+                    "is_note": is_note,
+                    "created_at": str(doc.get("created_at") or fm.get("created_at") or now),
+                    "updated_at": now,
+                }
+            )
+            self._write_canonical_markdown(target_md_path, updated_fm, body)
+            if old_md_path.resolve() != target_md_path.resolve() and old_md_path.is_file():
+                try:
+                    old_md_path.unlink()
+                    self._cleanup_empty_dir(old_md_path.parent, base_dir)
+                except OSError:
+                    pass
+
+            enrichment = DocumentEnrichment(
+                title=new_title,
+                topic=new_topic,
+                tags=new_tags,
+                summary=new_summary,
+                synonyms=synonyms,
+                hypothetical_questions=questions,
+            )
+            self._index_canonical_document(
+                doc_id=resolved_id,
+                source_path=str(updated_fm["source_path"]),
+                md_rel_path=new_md_rel,
+                source_type=str(updated_fm["source_type"]),
+                content_hash=str(updated_fm["content_hash"]),
+                enrichment=enrichment,
+                body_markdown=body,
+                page_count=int(updated_fm["page_count"]),
+                assets=list(updated_fm["assets"]),
+                is_note=is_note,
+                created_at=str(updated_fm["created_at"]),
+                updated_at=now,
+            )
+            self.wiki.refresh_all()
+            return {
+                "updated": True,
+                "doc_id": resolved_id,
+                "title": new_title,
+                "topic": new_topic,
+                "tags": new_tags,
+                "summary": new_summary,
+                "md_path": new_md_rel,
+                "updated_at": now,
+            }
+
     def rebuild_index(self, use_llm: bool = False) -> dict[str, Any]:
         """Rebuild kb_index.sqlite and wiki/ completely from docs/ and notes/ Markdown files."""
         with self._write_lock:
             self.init_workspace()
             self.tokenizer.reload_if_changed()
-            self.storage.reset_all()
 
             md_files: list[tuple[Path, bool]] = []
             for root_dir, is_note in ((self.config.docs_dir, False), (self.config.notes_dir, True)):
@@ -936,20 +1128,151 @@ class KnowledgeBaseService:
 
             rebuilt = 0
             errors: list[dict[str, str]] = []
-            for md_path, is_note in md_files:
-                md_rel = to_posix_rel(md_path, self.config.kb_root)
-                try:
-                    raw = read_text_smart(md_path)
-                    fm, body = split_frontmatter(raw)
-                    doc_id = str(fm.get("doc_id") or self._deterministic_doc_id(md_path))
-                    title = str(fm.get("title") or md_path.stem).strip()
-                    topic = str(
-                        fm.get("topic")
-                        or (md_path.parent.name if md_path.parent.name not in ("docs", "notes") else "未分类")
-                    ).strip()
-                    tags = [str(t).strip() for t in (fm.get("tags") or []) if str(t).strip()]
+            with self.storage.batch_transaction():
+                self.storage.reset_all()
+                for md_path, is_note in md_files:
+                    md_rel = to_posix_rel(md_path, self.config.kb_root)
+                    try:
+                        raw = read_text_smart(md_path)
+                        fm, body = split_frontmatter(raw)
+                        doc_id = str(fm.get("doc_id") or self._deterministic_doc_id(md_path))
+                        title = str(fm.get("title") or md_path.stem).strip()
+                        topic = str(
+                            fm.get("topic")
+                            or (md_path.parent.name if md_path.parent.name not in ("docs", "notes") else "未分类")
+                        ).strip()
+                        tags = _coerce_str_list(fm.get("tags"))
+                        content_hash = str(
+                            fm.get("content_hash") or hashlib.sha256(body.encode("utf-8")).hexdigest()
+                        )
+                        created_at = str(fm.get("created_at") or utc_now_iso())
+                        updated_at = str(fm.get("updated_at") or utc_now_iso())
 
-                    if use_llm and self.config.llm.enable_enrichment and self.llm.is_available():
+                        if use_llm and self.config.llm.enable_enrichment and self.llm.is_available():
+                            existing_topics = [str(t["topic"]) for t in self.storage.list_topics()]
+                            enrichment = self.llm.enrich_document(
+                                title=title,
+                                content=body,
+                                existing_topics=existing_topics,
+                                default_topic=topic,
+                                default_tags=tags,
+                            )
+                            enrichment.title = title
+                            enrichment.topic = topic
+                            enrichment.tags = list(dict.fromkeys([*tags, *enrichment.tags]))
+                            updated_at = utc_now_iso()
+                            fm_updated = dict(fm)
+                            fm_updated.update(
+                                {
+                                    "doc_id": doc_id,
+                                    "title": enrichment.title,
+                                    "topic": enrichment.topic,
+                                    "tags": enrichment.tags,
+                                    "summary": enrichment.summary,
+                                    "synonyms": enrichment.synonyms,
+                                    "hypothetical_questions": enrichment.hypothetical_questions,
+                                    "source_path": str(fm.get("source_path") or md_rel),
+                                    "source_type": str(fm.get("source_type") or ("note" if is_note else "markdown")),
+                                    "content_hash": content_hash,
+                                    "page_count": int(fm.get("page_count") or 1),
+                                    "assets": _coerce_str_list(fm.get("assets")),
+                                    "is_note": bool(fm.get("is_note", is_note)),
+                                    "created_at": created_at,
+                                    "updated_at": updated_at,
+                                }
+                            )
+                            self._write_canonical_markdown(md_path, fm_updated, body)
+                        elif fm.get("summary") or fm.get("synonyms") or fm.get("hypothetical_questions"):
+                            enrichment = DocumentEnrichment(
+                                title=title,
+                                topic=topic,
+                                tags=tags,
+                                summary=str(fm.get("summary") or ""),
+                                synonyms=_coerce_str_list(fm.get("synonyms")),
+                                hypothetical_questions=_coerce_str_list(fm.get("hypothetical_questions")),
+                            )
+                        else:
+                            enrichment = LLMClient.fallback_enrichment(
+                                title=title,
+                                content=body,
+                                default_topic=topic,
+                                default_tags=tags,
+                            )
+
+                        self._index_canonical_document(
+                            doc_id=doc_id,
+                            source_path=str(fm.get("source_path") or md_rel),
+                            md_rel_path=md_rel,
+                            source_type=str(fm.get("source_type") or ("note" if is_note else "markdown")),
+                            content_hash=content_hash,
+                            enrichment=enrichment,
+                            body_markdown=body,
+                            page_count=int(fm.get("page_count") or 1),
+                            assets=_coerce_str_list(fm.get("assets")),
+                            is_note=bool(fm.get("is_note", is_note)),
+                            created_at=created_at,
+                            updated_at=updated_at,
+                        )
+                        rebuilt += 1
+                    except Exception as exc:
+                        logger.exception("Failed rebuilding index for %s", md_path)
+                        errors.append({"md_path": md_rel, "error": str(exc)})
+
+            self.storage.optimize()
+            self.wiki.refresh_all()
+            return {
+                "rebuilt_entries": rebuilt,
+                "failed": len(errors),
+                "errors": errors,
+                "db_path": str(self.config.db_path),
+            }
+
+    def enrich_docs(self, *, only_fallback: bool = True, limit: int | None = None) -> dict[str, Any]:
+        """Run DeepSeek semantic enrichment on entries (optionally only fallback/offline items)."""
+        llm_ready = self.config.llm.enable_enrichment and self.llm.is_available()
+        with self._write_lock:
+            self.init_workspace()
+            docs = self.storage.list_docs()
+            if not llm_ready:
+                return {
+                    "llm_available": False,
+                    "scanned": len(docs),
+                    "enriched": 0,
+                    "skipped": len(docs),
+                    "failed": 0,
+                    "enriched_doc_ids": [],
+                    "errors": [],
+                    "message": "内网 DeepSeek 模型当前未配置或离线，无法补全语义增强。",
+                }
+
+            self.tokenizer.reload_if_changed()
+            enriched_ids: list[str] = []
+            skipped = 0
+            errors: list[dict[str, str]] = []
+            max_items = limit if (limit is not None and limit > 0) else None
+
+            with self.storage.batch_transaction():
+                for doc in docs:
+                    if max_items is not None and len(enriched_ids) >= max_items:
+                        break
+                    doc_id = str(doc["doc_id"])
+                    md_rel = str(doc["md_path"])
+                    md_path = self.config.kb_root / md_rel
+                    if not md_path.is_file():
+                        skipped += 1
+                        continue
+                    has_synonyms = bool(str(doc.get("synonyms") or "").strip())
+                    has_questions = bool(str(doc.get("hypothetical_questions") or "").strip())
+                    if only_fallback and has_synonyms and has_questions:
+                        skipped += 1
+                        continue
+
+                    try:
+                        raw = read_text_smart(md_path)
+                        fm, body = split_frontmatter(raw)
+                        title = str(doc["title"]).strip()
+                        topic = str(doc["topic"]).strip() or "未分类"
+                        tags = _coerce_str_list(doc.get("tags"))
                         existing_topics = [str(t["topic"]) for t in self.storage.list_topics()]
                         enrichment = self.llm.enrich_document(
                             title=title,
@@ -960,55 +1283,370 @@ class KnowledgeBaseService:
                         )
                         enrichment.title = title
                         enrichment.topic = topic
-                    elif fm.get("summary") or fm.get("synonyms") or fm.get("hypothetical_questions"):
-                        enrichment = DocumentEnrichment(
-                            title=title,
-                            topic=topic,
-                            tags=tags,
-                            summary=str(fm.get("summary") or ""),
-                            synonyms=[str(x).strip() for x in (fm.get("synonyms") or []) if str(x).strip()],
-                            hypothetical_questions=[
-                                str(x).strip() for x in (fm.get("hypothetical_questions") or []) if str(x).strip()
-                            ],
-                        )
-                    else:
-                        enrichment = LLMClient.fallback_enrichment(
-                            title=title,
-                            content=body,
-                            default_topic=topic,
-                            default_tags=tags,
-                        )
+                        enrichment.tags = list(dict.fromkeys([*tags, *enrichment.tags]))
 
-                    content_hash = str(
-                        fm.get("content_hash") or hashlib.sha256(body.encode("utf-8")).hexdigest()
-                    )
-                    self._index_canonical_document(
-                        doc_id=doc_id,
-                        source_path=str(fm.get("source_path") or md_rel),
-                        md_rel_path=md_rel,
-                        source_type=str(fm.get("source_type") or ("note" if is_note else "markdown")),
-                        content_hash=content_hash,
-                        enrichment=enrichment,
-                        body_markdown=body,
-                        page_count=int(fm.get("page_count") or 1),
-                        assets=[str(a) for a in (fm.get("assets") or [])],
-                        is_note=bool(fm.get("is_note", is_note)),
-                        created_at=str(fm.get("created_at") or utc_now_iso()),
-                        updated_at=str(fm.get("updated_at") or utc_now_iso()),
-                    )
-                    rebuilt += 1
-                except Exception as exc:
-                    logger.exception("Failed rebuilding index for %s", md_path)
-                    errors.append({"md_path": md_rel, "error": str(exc)})
+                        now = utc_now_iso()
+                        is_note = bool(doc["is_note"])
+                        fm_updated = dict(fm)
+                        fm_updated.update(
+                            {
+                                "doc_id": doc_id,
+                                "title": enrichment.title,
+                                "topic": enrichment.topic,
+                                "tags": enrichment.tags,
+                                "summary": enrichment.summary,
+                                "synonyms": enrichment.synonyms,
+                                "hypothetical_questions": enrichment.hypothetical_questions,
+                                "source_path": str(doc.get("source_path") or md_rel),
+                                "source_type": str(doc.get("source_type") or ("note" if is_note else "markdown")),
+                                "content_hash": str(doc.get("content_hash") or ""),
+                                "page_count": int(doc.get("page_count") or 1),
+                                "assets": list(doc.get("assets") or []),
+                                "is_note": is_note,
+                                "created_at": str(doc.get("created_at") or now),
+                                "updated_at": now,
+                            }
+                        )
+                        self._write_canonical_markdown(md_path, fm_updated, body)
+                        self._index_canonical_document(
+                            doc_id=doc_id,
+                            source_path=str(fm_updated["source_path"]),
+                            md_rel_path=md_rel,
+                            source_type=str(fm_updated["source_type"]),
+                            content_hash=str(fm_updated["content_hash"]),
+                            enrichment=enrichment,
+                            body_markdown=body,
+                            page_count=int(fm_updated["page_count"]),
+                            assets=list(fm_updated["assets"]),
+                            is_note=is_note,
+                            created_at=str(fm_updated["created_at"]),
+                            updated_at=now,
+                        )
+                        enriched_ids.append(doc_id)
+                    except Exception as exc:
+                        logger.exception("Failed enriching %s", doc_id)
+                        errors.append({"doc_id": doc_id, "error": str(exc)})
 
-            self.storage.optimize()
-            self.wiki.refresh_all()
+            if enriched_ids:
+                self.storage.optimize()
+                self.wiki.refresh_all()
+
             return {
-                "rebuilt_entries": rebuilt,
+                "llm_available": True,
+                "scanned": len(docs),
+                "enriched": len(enriched_ids),
+                "skipped": skipped,
                 "failed": len(errors),
+                "enriched_doc_ids": enriched_ids,
                 "errors": errors,
-                "db_path": str(self.config.db_path),
             }
+
+    def lint_kb(self, with_llm: bool = False) -> dict[str, Any]:
+        """Audit knowledge base consistency, orphan assets, fallback entries, and broken links."""
+        docs = self.storage.list_docs()
+        issues: list[dict[str, str]] = []
+        active_ids: set[str] = set()
+        title_to_ids: dict[str, list[str]] = {}
+        fallback_count = 0
+
+        for doc in docs:
+            doc_id = str(doc["doc_id"])
+            active_ids.add(doc_id)
+            title = str(doc["title"]).strip()
+            title_to_ids.setdefault(title.lower(), []).append(doc_id)
+
+            md_rel = str(doc["md_path"])
+            md_file = self.config.kb_root / md_rel
+            if not md_file.is_file():
+                issues.append(
+                    {
+                        "code": "missing_canonical_md",
+                        "severity": "error",
+                        "doc_id": doc_id,
+                        "path": md_rel,
+                        "message": f"规范 Markdown 文件缺失：{md_rel}",
+                    }
+                )
+            else:
+                body_text = read_text_smart(md_file)
+                for match in _MD_ASSET_LINK_RE.finditer(body_text):
+                    ref = match.group(1).strip()
+                    if ref.startswith(("docs/assets/", "assets/")) and self.resolve_asset_path(ref) is None:
+                        issues.append(
+                            {
+                                "code": "broken_asset_link",
+                                "severity": "warning",
+                                "doc_id": doc_id,
+                                "path": ref,
+                                "message": f"文档中引用的图片资产不存在：{ref}",
+                            }
+                        )
+
+            src_rel = str(doc.get("source_path") or "")
+            if src_rel.startswith("raw/") and not (self.config.kb_root / src_rel).is_file():
+                issues.append(
+                    {
+                        "code": "missing_raw_source",
+                        "severity": "warning",
+                        "doc_id": doc_id,
+                        "path": src_rel,
+                        "message": f"raw/ 原文件已不存在，建议确认是否删除或执行清理：{src_rel}",
+                    }
+                )
+
+            if not str(doc.get("summary") or "").strip() or (
+                not str(doc.get("synonyms") or "").strip()
+                and not str(doc.get("hypothetical_questions") or "").strip()
+            ):
+                fallback_count += 1
+                issues.append(
+                    {
+                        "code": "missing_semantic_enrichment",
+                        "severity": "info",
+                        "doc_id": doc_id,
+                        "path": md_rel,
+                        "message": f"条目“{title}”缺少同义词/语义增强，可在模型在线时运行补全。",
+                    }
+                )
+
+        for _, dup_ids in title_to_ids.items():
+            if len(dup_ids) > 1:
+                issues.append(
+                    {
+                        "code": "duplicate_title",
+                        "severity": "warning",
+                        "doc_id": ", ".join(dup_ids),
+                        "path": "",
+                        "message": f"检测到重复标题条目：{', '.join(dup_ids)}",
+                    }
+                )
+
+        orphan_assets = 0
+        if self.config.assets_dir.is_dir():
+            for child in sorted(self.config.assets_dir.iterdir()):
+                if child.is_dir() and child.name not in active_ids:
+                    orphan_assets += 1
+                    issues.append(
+                        {
+                            "code": "orphan_asset_dir",
+                            "severity": "warning",
+                            "doc_id": child.name,
+                            "path": to_posix_rel(child, self.config.kb_root),
+                            "message": f"发现孤儿附图目录：{to_posix_rel(child, self.config.kb_root)}",
+                        }
+                    )
+
+        uningested_raw = 0
+        if self.config.raw_dir.is_dir():
+            indexed_sources = {str(d.get("source_path") or "") for d in docs}
+            for item in self._collect_files(self.config.raw_dir):
+                rel = to_posix_rel(item, self.config.kb_root)
+                if rel not in indexed_sources:
+                    uningested_raw += 1
+                    issues.append(
+                        {
+                            "code": "uningested_raw_file",
+                            "severity": "info",
+                            "doc_id": "",
+                            "path": rel,
+                            "message": f"raw/ 目录中有尚未入库的文件：{rel}",
+                        }
+                    )
+
+        failures = self.storage.list_failures()
+        for fail in failures:
+            issues.append(
+                {
+                    "code": "ingest_failure",
+                    "severity": "error",
+                    "doc_id": "",
+                    "path": str(fail["source_path"]),
+                    "message": f"历史入库失败记录（{fail['source_path']}）：{fail['error']}",
+                }
+            )
+
+        if with_llm and self.llm.is_available() and len(docs) > 1:
+            sample_lines = [
+                f"- [{d['doc_id']}] {d['title']}（主题：{d['topic']}）: {str(d.get('summary') or '')[:80]}"
+                for d in docs[:30]
+            ]
+            prompt = (
+                "请审阅以下知识库条目摘要列表，若发现明显主题冲突、过时重复或归类混乱，请用 JSON 输出建议。\n"
+                '只输出 JSON：{"hints": ["建议1", ...]}（若无明显问题返回 {"hints": []}）\n\n'
+                + "\n".join(sample_lines)
+            )
+            try:
+                raw_resp = self.llm._chat([{"role": "user", "content": prompt}], max_tokens=512)
+                parsed = self.llm._extract_json(raw_resp)
+                if isinstance(parsed, dict) and isinstance(parsed.get("hints"), list):
+                    for hint in parsed["hints"][:5]:
+                        msg = str(hint).strip()
+                        if msg:
+                            issues.append(
+                                {
+                                    "code": "llm_consistency_hint",
+                                    "severity": "info",
+                                    "doc_id": "",
+                                    "path": "",
+                                    "message": msg,
+                                }
+                            )
+            except Exception as exc:
+                logger.warning("LLM lint hint skipped: %s", exc)
+
+        error_count = sum(1 for i in issues if i["severity"] == "error")
+        warning_count = sum(1 for i in issues if i["severity"] == "warning")
+        return {
+            "ok": error_count == 0,
+            "summary": {
+                "total_entries": len(docs),
+                "total_issues": len(issues),
+                "errors": error_count,
+                "warnings": warning_count,
+                "fallback_entries": fallback_count,
+                "orphan_asset_dirs": orphan_assets,
+                "uningested_raw_files": uningested_raw,
+                "ingest_failures": len(failures),
+            },
+            "issues": issues,
+        }
+
+    def watch_raw(
+        self,
+        *,
+        interval: float = 3.0,
+        use_llm: bool = True,
+        once: bool = False,
+        max_cycles: int | None = None,
+    ) -> dict[str, Any]:
+        """Poll raw/ directory for changes and incrementally ingest/prune without extra dependencies."""
+        self.init_workspace()
+        poll_interval = max(0.5, float(interval))
+        previous_snapshot: dict[str, tuple[int, int]] = {}
+        cycles = 0
+        total_ingested = 0
+        total_pruned = 0
+
+        def _snapshot_raw() -> dict[str, tuple[int, int]]:
+            snap: dict[str, tuple[int, int]] = {}
+            for path in self._collect_files(self.config.raw_dir):
+                try:
+                    st = path.stat()
+                    snap[str(path)] = (int(st.st_size), int(st.st_mtime_ns))
+                except OSError:
+                    continue
+            return snap
+
+        try:
+            while True:
+                cycles += 1
+                current = _snapshot_raw()
+                changed_paths = [
+                    path_str
+                    for path_str, sig in current.items()
+                    if previous_snapshot.get(path_str) != sig
+                ]
+                removed_paths = set(previous_snapshot.keys()) - set(current.keys())
+
+                if cycles == 1 or changed_paths:
+                    ingest_target: str | Path | None = None if cycles == 1 else None
+                    if cycles == 1:
+                        res = self.ingest_path(target_path=ingest_target, force=False, use_llm=use_llm)
+                        total_ingested += int(res.get("ingested", 0))
+                    else:
+                        for changed in changed_paths:
+                            res = self.ingest_path(target_path=changed, force=False, use_llm=use_llm)
+                            total_ingested += int(res.get("ingested", 0))
+
+                if removed_paths:
+                    prune_res = self.prune_missing()
+                    total_pruned += len(prune_res.get("pruned_docs", []))
+
+                previous_snapshot = current
+                if once or (max_cycles is not None and cycles >= max_cycles):
+                    break
+                time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            pass
+
+        return {
+            "cycles": cycles,
+            "ingested": total_ingested,
+            "pruned": total_pruned,
+            "watched_dir": str(self.config.raw_dir),
+        }
+
+    def init_opencode_config(
+        self,
+        project_dir: str | Path = ".",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Generate ready-to-run opencode.json and AGENTS.md snippets for the current OS & Python."""
+        self.init_workspace()
+        target_dir = Path(project_dir).expanduser().resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        opencode_path = target_dir / "opencode.json"
+        if opencode_path.is_file() and not force:
+            try:
+                existing_cfg = json.loads(opencode_path.read_text(encoding="utf-8"))
+                if not isinstance(existing_cfg, dict):
+                    existing_cfg = {}
+            except Exception:
+                existing_cfg = {}
+        else:
+            existing_cfg = {}
+
+        if "$schema" not in existing_cfg:
+            existing_cfg["$schema"] = "https://opencode.ai/config.json"
+        mcp_map = existing_cfg.get("mcp")
+        if not isinstance(mcp_map, dict):
+            mcp_map = {}
+        mcp_map["opencode-kb"] = {
+            "type": "local",
+            "command": [
+                sys.executable,
+                "-m",
+                "opencode_kb.server",
+                "--kb-root",
+                str(self.config.kb_root),
+            ],
+            "enabled": True,
+        }
+        existing_cfg["mcp"] = mcp_map
+        atomic_write_text(opencode_path, json.dumps(existing_cfg, ensure_ascii=False, indent=2) + "\n")
+
+        kb_snippet = (
+            "<!-- opencode-kb:start -->\n"
+            "## 个人知识库检索规则（opencode-kb）\n\n"
+            "- 遇到架构设计、内网排障或私有术语问题时，先使用 `opencode-kb` MCP 工具核对，再回答。\n"
+            "- 全局/对比问题先调用 `kb_browse_wiki`；具体排查调用 `kb_search`（可补充 2~5 个同义词到 `extra_terms`）。\n"
+            "- 查到条目后调用 `kb_read_doc` 精读原文；涉及流程图/截图时调用 `kb_read_asset` 查看原图。\n"
+            "- 解决新问题或发现文档偏差后，调用 `kb_save_note` 沉淀或 `kb_update_doc` 整理分类标签。\n"
+            "<!-- opencode-kb:end -->"
+        )
+        agents_path = target_dir / "AGENTS.md"
+        if agents_path.is_file() and not force:
+            existing_agents = read_text_smart(agents_path)
+            marker_re = re.compile(
+                r"<!-- opencode-kb:start -->.*?<!-- opencode-kb:end -->",
+                re.DOTALL,
+            )
+            if marker_re.search(existing_agents):
+                updated_agents = marker_re.sub(kb_snippet, existing_agents)
+            else:
+                updated_agents = existing_agents.rstrip() + "\n\n" + kb_snippet + "\n"
+            atomic_write_text(agents_path, updated_agents)
+        else:
+            atomic_write_text(agents_path, kb_snippet + "\n")
+
+        return {
+            "project_dir": str(target_dir),
+            "kb_root": str(self.config.kb_root),
+            "opencode_json": str(opencode_path),
+            "agents_md": str(agents_path),
+            "python_executable": sys.executable,
+        }
 
     def doctor(self, check_llm: bool = False) -> dict[str, Any]:
         """Run diagnostic health checks on runtime dependencies, SQLite integrity, and LLM."""
