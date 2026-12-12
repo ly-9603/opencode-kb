@@ -60,7 +60,7 @@
           <div class="search-inputs">
             <label class="field">
               <span class="field-label">检索词或报错码</span>
-              <input type="search" id="search-query" name="q" placeholder="例如：K8s 内存溢出、ERR_NET_9042、refreshToken" autocomplete="off">
+              <input type="search" id="search-query" name="q" placeholder="例如：K8s 内存溢出、ERR_NET_9042、refreshToken（按 / 快速聚焦）" autocomplete="off">
             </label>
             <label class="field field-extra">
               <span class="field-label">补充同义词（可选，逗号分隔）</span>
@@ -91,7 +91,10 @@
                 <h2 id="reader-title">在左侧选择一条记录开始精读</h2>
                 <p id="reader-meta" class="muted-meta"></p>
               </div>
-              <button type="button" id="open-delete-btn" class="btn-danger-outline" hidden>删除此条目</button>
+              <div class="reader-head-actions">
+                <button type="button" id="reader-append-note-btn" class="btn-secondary" hidden>追加到此笔记</button>
+                <button type="button" id="open-delete-btn" class="btn-danger-outline" hidden>删除此条目</button>
+              </div>
             </div>
 
             <div class="reader-tabs" id="reader-tabs" hidden>
@@ -211,8 +214,8 @@
         <section class="ops-block">
           <h2>上传文件直接入库</h2>
           <p class="hint-text">文件将安全存入知识库 <code>raw/</code> 目录并自动完成解析与建索引（支持 PDF、Word、PPT、Excel、Markdown 与常见代码/文本文件）。</p>
-          <div id="upload-dropzone" class="dropzone" tabindex="0">
-            <p>把文件拖拽到这里，或点击下方按钮选择文件</p>
+          <div id="upload-dropzone" class="dropzone" tabindex="0" role="button" aria-label="上传文件区域，拖拽文件到此处或按回车、空格键选择文件">
+            <p>把文件拖拽到这里，或点击 / 按回车键选择文件</p>
             <input type="file" id="upload-input" multiple>
           </div>
           <label class="checkbox-inline">
@@ -245,6 +248,7 @@
               <button type="button" id="btn-doctor" class="btn-secondary">运行自检</button>
             </div>
           </div>
+          <div id="ops-summary" class="ops-summary" hidden></div>
           <pre id="ops-output" class="ops-output" hidden></pre>
         </section>
 
@@ -253,7 +257,7 @@
           <p class="hint-text">写入 <code>.kb/custom_dict.txt</code> 并立即热重载，防止专业术语或项目代号被拆碎。</p>
           <form id="terms-form" class="inline-form">
             <input type="text" id="terms-input" placeholder="多个词用逗号分隔，例如：微通道热解耦, DeepSeekV4" required>
-            <button type="submit" class="btn-secondary">添加到词典</button>
+            <button type="submit" id="btn-add-terms" class="btn-secondary">添加到词典</button>
           </form>
         </section>
 
