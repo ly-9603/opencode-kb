@@ -1,0 +1,284 @@
+"""Configuration models, environment overrides, atomic writes, and cross-platform path helpers."""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+_WIN_FORBIDDEN_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_MULTI_DASH_RE = re.compile(r"-{2,}")
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+class LLMConfig(BaseModel):
+    """Configuration for the intranet OpenAI-compatible DeepSeek endpoint."""
+
+    base_url: str = ""
+    api_key: str = ""
+    api_key_env: str = "DEEPSEEK_API_KEY"
+    model: str = "DeepSeek-V4.1-Flash-1017"
+    timeout_seconds: float = 90.0
+    max_retries: int = 3
+    retry_backoff_seconds: float = 1.0
+    max_concurrent_pages: int = 4
+    enable_visual_pdf: bool = True
+    enable_enrichment: bool = True
+    enable_rerank: bool = True
+    enable_query_expansion_on_zero_hits: bool = True
+    disabled: bool = False
+
+
+class PDFConfig(BaseModel):
+    """Configuration for PDF text extraction vs. visual page routing."""
+
+    min_text_chars_per_page: int = 80
+    visual_if_images: bool = True
+    min_image_width: float = 120.0
+    min_image_height: float = 80.0
+    min_image_area_ratio: float = 0.03
+    enable_vector_diagram_detection: bool = True
+    min_vector_primitives: int = 35
+    render_scale: float = 1.8
+
+
+class ChunkingConfig(BaseModel):
+    """Configuration for markdown-aware chunking."""
+
+    max_chars: int = 1400
+    overlap_chars: int = 180
+
+
+class SearchConfig(BaseModel):
+    """Configuration for hybrid RRF fusion and reranking."""
+
+    rrf_k: int = 60
+    rerank_candidates: int = 25
+    default_top_k: int = 8
+    max_chunks_per_doc: int = 2
+    and_boost_weight: float = 1.2
+    doc_channel_weight: float = 1.1
+    vector_channel_weight: float = 1.2
+    wiki_max_chars: int = 25000
+
+
+class EmbeddingHookConfig(BaseModel):
+    """Optional future hook if an internal Embedding HTTP API becomes available."""
+
+    enabled: bool = False
+    api_url: str = ""
+    api_key: str = ""
+    api_key_env: str = "EMBEDDING_API_KEY"
+    model: str = ""
+    timeout_seconds: float = 30.0
+
+
+class KBConfig(BaseModel):
+    """Root configuration for an opencode-kb workspace."""
+
+    kb_root: Path = Field(default_factory=lambda: Path("./kb-data").resolve())
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    pdf: PDFConfig = Field(default_factory=PDFConfig)
+    chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig)
+    embedding: EmbeddingHookConfig = Field(default_factory=EmbeddingHookConfig)
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.kb_root / "raw"
+
+    @property
+    def docs_dir(self) -> Path:
+        return self.kb_root / "docs"
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.docs_dir / "assets"
+
+    @property
+    def notes_dir(self) -> Path:
+        return self.kb_root / "notes"
+
+    @property
+    def wiki_dir(self) -> Path:
+        return self.kb_root / "wiki"
+
+    @property
+    def meta_dir(self) -> Path:
+        return self.kb_root / ".kb"
+
+    @property
+    def db_path(self) -> Path:
+        return self.meta_dir / "kb_index.sqlite"
+
+    @property
+    def custom_dict_path(self) -> Path:
+        return self.meta_dir / "custom_dict.txt"
+
+    @property
+    def config_file_path(self) -> Path:
+        return self.kb_root / "kb_config.yaml"
+
+    def resolve_api_key(self) -> str:
+        """Return effective API key from explicit config or environment variables."""
+        if self.llm.api_key:
+            return self.llm.api_key
+        for env_name in ("LLM_API_KEY", self.llm.api_key_env, "DEEPSEEK_API_KEY"):
+            if env_name:
+                val = os.environ.get(env_name, "").strip()
+                if val:
+                    return val
+        return ""
+
+    def resolve_embedding_api_key(self) -> str:
+        """Return effective API key for optional internal Embedding HTTP API."""
+        if self.embedding.api_key:
+            return self.embedding.api_key
+        for env_name in ("EMBEDDING_API_KEY", self.embedding.api_key_env):
+            if env_name:
+                val = os.environ.get(env_name, "").strip()
+                if val:
+                    return val
+        return ""
+
+
+def _parse_bool(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+    tmp_path = path.parent / tmp_name
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def load_config(
+    kb_root: str | Path | None = None,
+    config_path: str | Path | None = None,
+) -> KBConfig:
+    """Load KBConfig from YAML and apply environment variable overrides."""
+    env_kb_root = os.environ.get("KB_ROOT", "").strip()
+    effective_root_raw = kb_root or env_kb_root or None
+
+    yaml_data: dict[str, Any] = {}
+    candidate_cfg: Path | None = None
+    if config_path is not None:
+        candidate_cfg = Path(config_path).expanduser().resolve()
+    elif effective_root_raw is not None:
+        candidate_cfg = Path(effective_root_raw).expanduser().resolve() / "kb_config.yaml"
+    else:
+        local_cfg = Path("./kb_config.yaml").resolve()
+        default_cfg = Path("./kb-data/kb_config.yaml").resolve()
+        candidate_cfg = local_cfg if local_cfg.is_file() else default_cfg
+
+    if candidate_cfg is not None and candidate_cfg.is_file():
+        raw_loaded = yaml.safe_load(candidate_cfg.read_text(encoding="utf-8"))
+        if isinstance(raw_loaded, dict):
+            yaml_data = raw_loaded
+
+    if effective_root_raw is not None:
+        resolved_root = Path(effective_root_raw).expanduser().resolve()
+    elif yaml_data.get("kb_root"):
+        resolved_root = Path(str(yaml_data["kb_root"])).expanduser().resolve()
+    else:
+        resolved_root = Path("./kb-data").resolve()
+
+    yaml_data["kb_root"] = resolved_root
+    cfg = KBConfig.model_validate(yaml_data)
+
+    # Environment variable overrides take highest priority over YAML values
+    env_base_url = os.environ.get("LLM_BASE_URL", "").strip()
+    if env_base_url:
+        cfg.llm.base_url = env_base_url
+
+    for env_name in ("LLM_API_KEY", cfg.llm.api_key_env, "DEEPSEEK_API_KEY"):
+        if env_name:
+            env_api_key = os.environ.get(env_name, "").strip()
+            if env_api_key:
+                cfg.llm.api_key = env_api_key
+                break
+
+    env_model = os.environ.get("LLM_MODEL", "").strip()
+    if env_model:
+        cfg.llm.model = env_model
+
+    env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS", "").strip()
+    if env_timeout:
+        try:
+            cfg.llm.timeout_seconds = float(env_timeout)
+        except ValueError:
+            pass
+
+    env_disable = os.environ.get("KB_DISABLE_LLM", "").strip()
+    if env_disable:
+        cfg.llm.disabled = _parse_bool(env_disable)
+
+    env_emb_url = os.environ.get("EMBEDDING_API_URL", "").strip()
+    if env_emb_url:
+        cfg.embedding.api_url = env_emb_url
+
+    for env_name in ("EMBEDDING_API_KEY", cfg.embedding.api_key_env):
+        if env_name:
+            env_emb_key = os.environ.get(env_name, "").strip()
+            if env_emb_key:
+                cfg.embedding.api_key = env_emb_key
+                break
+
+    env_emb_model = os.environ.get("EMBEDDING_MODEL", "").strip()
+    if env_emb_model:
+        cfg.embedding.model = env_emb_model
+
+    if env_emb_url and env_emb_model:
+        cfg.embedding.enabled = True
+
+    return cfg
+
+
+def safe_slug(text: str, max_len: int = 80) -> str:
+    """Create a Windows/Linux-safe filename slug preserving CJK and ASCII alphanumerics."""
+    cleaned = text.strip()
+    cleaned = _WIN_FORBIDDEN_RE.sub("-", cleaned)
+    cleaned = re.sub(r"\s+", "-", cleaned)
+    cleaned = _MULTI_DASH_RE.sub("-", cleaned)
+    cleaned = cleaned.strip("._- ")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip("._- ")
+    if not cleaned:
+        return "untitled"
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        cleaned = f"kb-{cleaned}"
+    return cleaned
+
+
+def to_posix_rel(path: Path, root: Path) -> str:
+    """Return a normalized POSIX relative path when inside root, else POSIX full path."""
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()

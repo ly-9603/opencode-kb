@@ -1,0 +1,65 @@
+# opencode-kb 配置文件示例 (v0.2.0)
+# 复制到你的知识库根目录并重命名为 kb_config.yaml（也可通过环境变量覆盖）
+
+# 知识库根目录（留空则自动使用配置文件所在目录或环境变量 KB_ROOT）
+# kb_root: "/path/to/my-kb"
+
+llm:
+  # 内网 OpenAI 兼容接口地址，例如 http://10.x.x.x:8000/v1
+  base_url: "http://127.0.0.1:8000/v1"
+  # 优先从环境变量 LLM_API_KEY 或该字段指定的环境变量读取密钥（建议留空，勿明文落盘）
+  api_key_env: "DEEPSEEK_API_KEY"
+  # api_key: ""
+  model: "DeepSeek-V4.1-Flash-1017"
+  timeout_seconds: 90.0
+  # 瞬态超时/限流重试次数与指数退避基准秒数
+  max_retries: 3
+  retry_backoff_seconds: 1.0
+  # 多页视觉解析并发数
+  max_concurrent_pages: 4
+  # 是否启用多模态解析 PDF 扫描页与架构图页
+  enable_visual_pdf: true
+  # 是否启用入库期自动摘要、同义词扩展与反向问题生成
+  enable_enrichment: true
+  # 是否启用检索期 Listwise 精排
+  enable_rerank: true
+  # 零命中时是否由 DeepSeek 自动扩展同义词重试一次
+  enable_query_expansion_on_zero_hits: true
+  # 设为 true 可强制全离线降级（不发任何 LLM 请求）
+  disabled: false
+
+pdf:
+  # 单页提取文本少于该字符数时，自动判定为扫描页/纯图页并走多模态解析
+  min_text_chars_per_page: 80
+  # 页面含显著大图时才触发多模态（自动过滤页眉/页脚小 Logo）
+  visual_if_images: true
+  min_image_width: 120.0
+  min_image_height: 80.0
+  min_image_area_ratio: 0.03
+  # 稀疏文本页含大量矢量图元（流程图/架构图）时也触发多模态渲染
+  enable_vector_diagram_detection: true
+  min_vector_primitives: 35
+  # pypdfium2 渲染倍率（1.8 兼顾清晰度与内网接口耗时）
+  render_scale: 1.8
+
+chunking:
+  max_chars: 1400
+  overlap_chars: 180
+
+search:
+  rrf_k: 60
+  rerank_candidates: 25
+  default_top_k: 8
+  max_chunks_per_doc: 2
+  and_boost_weight: 1.2
+  doc_channel_weight: 1.1
+  vector_channel_weight: 1.2
+  wiki_max_chars: 25000
+
+# 预留：未来若内网部署了独立 Embedding HTTP API，可开启此项（或设 EMBEDDING_API_URL + EMBEDDING_MODEL）
+embedding:
+  enabled: false
+  api_url: ""
+  api_key_env: "EMBEDDING_API_KEY"
+  model: ""
+  timeout_seconds: 30.0

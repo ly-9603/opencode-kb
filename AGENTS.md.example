@@ -1,0 +1,21 @@
+# OpenCode 个人知识库协作规范（放入 ~/.config/opencode/AGENTS.md 或项目根目录 AGENTS.md）
+
+当用户提问涉及个人资料、技术文档、历史项目经验、排障方案或内网规范时，遵循以下规则：
+
+1. **优先检索知识库**：
+   - 遇到宏观、跨文档、对比总结类问题（例如“总结我记录过的所有……方案”），先调用 `kb_browse_wiki`（可传 `topic="TAGS"` 按标签速览，或指定主题名），或用 `kb_list_docs` 列出条目，再决定精读哪些文档。
+   - 遇到具体技术问题、术语或报错排查，调用 `kb_search(query, extra_terms=[...], topic=..., tag=..., only_notes=...)`；检索时可主动补充 2~4 个中英文同义词或技术缩写到 `extra_terms` 提高召回率。
+   - `kb_search` 只返回候选摘要与片段，确认高度相关后，调用 `kb_read_doc(doc_id, section=...)` 精读原文关键章节。
+   - 如需查阅某页提取的图表，可结合 `kb_read_doc` 返回的 `assets` 图片路径直接读取分析。
+
+2. **严格引用来源**：
+   - 基于知识库回答时，必须在结论旁标注来源文档路径（`md_path` / `source_path`）、章节名和页码（若有）。
+   - 如果知识库中没有相关记录，明确告知未检索到，不要编造。
+
+3. **读写闭环（经验沉淀与追加）**：
+   - 当用户说“记到知识库”、“沉淀下来”、“保存这个排障记录”时，先将问题背景、根因分析、解决步骤和关键命令整理为清晰的结构化 Markdown，再调用 `kb_save_note(title, content, topic, tags, mode="overwrite")` 落盘并自动更新索引和 Wiki。
+   - 当用户说“补充到之前的笔记里”、“追加这条经验”时，使用 `kb_save_note(..., mode="append")` 追加并保留历史记录与标签。
+
+4. **入库与维护**：
+   - 当用户将新 PDF/Word/PPT/Markdown 放入知识库 `raw/` 目录并要求入库时，调用 `kb_ingest` 触发增量解析与建索引。
+   - 需要清理已下线文档或作废笔记时，先向用户确认再调用 `kb_delete(doc_id, delete_files=...)`。

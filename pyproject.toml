@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opencode-kb"
+version = "0.2.0"
+description = "Zero-weight, pure-PyPI, cross-platform personal AI knowledge base and MCP server for OpenCode + DeepSeek-V4.1-Flash"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+  {name = "opencode-kb contributors"},
+]
+dependencies = [
+  "mcp>=1.2.0",
+  "openai>=1.40.0",
+  "httpx>=0.27.0",
+  "pdfplumber>=0.11.0",
+  "pypdfium2>=4.30.0",
+  "python-docx>=1.1.0",
+  "python-pptx>=1.0.0",
+  "openpyxl>=3.1.0",
+  "pydantic>=2.7.0",
+  "pyyaml>=6.0.0",
+  "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+cn = ["jieba>=0.42.1"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+opencode-kb = "opencode_kb.cli:main"
+opencode-kb-mcp = "opencode_kb.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
