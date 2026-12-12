@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import threading
 import urllib.parse
 from pathlib import Path
 
+import httpx
 from conftest import FakeLLMClient, write_scanned_image_pdf
 from starlette.testclient import TestClient
 
@@ -127,3 +131,283 @@ def test_web_console_static_security_and_full_api(fake_llm_config: KBConfig, tmp
     del_resp = client.delete(f"/api/doc/{note_id}?delete_files=true")
     assert del_resp.status_code == 200
     assert client.get(f"/api/doc/{note_id}").status_code == 404
+
+
+def test_web_console_streaming_upload_413_cutoff(fake_llm_config: KBConfig) -> None:
+    fake_llm_config.web.max_upload_mb = 1
+    fake_llm = FakeLLMClient(fake_llm_config)
+    service = KnowledgeBaseService(fake_llm_config, llm=fake_llm)
+    service.init_workspace()
+
+    upload_calls: list[dict[str, object]] = []
+    orig_upload = service.upload_and_ingest
+
+    def spy_upload(**kwargs: object) -> dict[str, object]:
+        upload_calls.append(kwargs)
+        return orig_upload(**kwargs)  # type: ignore[arg-type]
+
+    service.upload_and_ingest = spy_upload  # type: ignore[method-assign]
+    app = create_web_app(fake_llm_config, service=service)
+
+    # 1) Oversized Content-Length header must abort with 413 before reading body stream
+    body_receive_calls = 0
+
+    async def call_with_oversized_content_length() -> tuple[int, dict[str, object]]:
+        sent: list[dict[str, object]] = []
+
+        async def receive() -> dict[str, object]:
+            nonlocal body_receive_calls
+            body_receive_calls += 1
+            return {"type": "http.request", "body": b"x" * 1024, "more_body": False}
+
+        async def send(message: dict[str, object]) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/upload",
+            "raw_path": b"/api/upload",
+            "query_string": b"filename=header_too_big.txt",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-length", str(1024 * 1024 + 1).encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await app(scope, receive, send)
+        status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")  # type: ignore[arg-type]
+        return int(status), json.loads(body.decode("utf-8"))  # type: ignore[arg-type]
+
+    status_hdr, payload_hdr = asyncio.run(call_with_oversized_content_length())
+    assert status_hdr == 413
+    assert "error" in payload_hdr
+    assert body_receive_calls == 0
+    assert upload_calls == []
+
+    # 2) Chunked stream without Content-Length must abort as soon as cumulative bytes exceed 1 MiB
+    stream_receive_calls = 0
+
+    async def call_with_chunked_stream() -> tuple[int, dict[str, object]]:
+        sent: list[dict[str, object]] = []
+        chunk = b"z" * (256 * 1024)
+
+        async def receive() -> dict[str, object]:
+            nonlocal stream_receive_calls
+            stream_receive_calls += 1
+            return {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": stream_receive_calls < 10,
+            }
+
+        async def send(message: dict[str, object]) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/upload",
+            "raw_path": b"/api/upload",
+            "query_string": b"filename=stream_too_big.txt",
+            "headers": [(b"host", b"testserver")],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await app(scope, receive, send)
+        status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")  # type: ignore[arg-type]
+        return int(status), json.loads(body.decode("utf-8"))  # type: ignore[arg-type]
+
+    status_stream, payload_stream = asyncio.run(call_with_chunked_stream())
+    assert status_stream == 413
+    assert "error" in payload_stream
+    assert stream_receive_calls == 5  # 4 * 256 KB <= 1 MiB, aborted immediately on 5th chunk
+    assert upload_calls == []
+
+    # 3) Also verify via TestClient (chunked generator -> 413) and valid stream -> 200
+    client = TestClient(app)
+
+    def oversized_stream():
+        chunk = b"z" * (256 * 1024)
+        for _ in range(10):
+            yield chunk
+
+    stream_resp = client.post(
+        "/api/upload?filename=stream_too_big.txt",
+        content=oversized_stream(),
+    )
+    assert stream_resp.status_code == 413
+    assert "error" in stream_resp.json()
+    assert upload_calls == []
+
+    # 4) Chunked stream within limit succeeds
+    def valid_stream():
+        yield b"# Streamed Note\n\n"
+        yield b"Streaming upload within 1 MiB succeeds."
+
+    ok_resp = client.post(
+        "/api/upload?filename=stream_ok.md&use_llm=false",
+        content=valid_stream(),
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["ingested"] == 1
+    assert len(upload_calls) == 1
+
+
+def test_web_console_save_note_topic_passthrough(fake_llm_config: KBConfig) -> None:
+    fake_llm = FakeLLMClient(fake_llm_config)
+    service = KnowledgeBaseService(fake_llm_config, llm=fake_llm)
+    service.init_workspace()
+
+    recorded_topics: list[str | None] = []
+    orig_save_note = service.save_note
+
+    def spy_save_note(**kwargs: object) -> dict[str, object]:
+        recorded_topics.append(kwargs.get("topic"))  # type: ignore[arg-type]
+        return orig_save_note(**kwargs)  # type: ignore[arg-type]
+
+    service.save_note = spy_save_note  # type: ignore[method-assign]
+    client = TestClient(create_web_app(fake_llm_config, service=service))
+
+    assert (
+        client.post(
+            "/api/notes",
+            json={
+                "title": "透传测试笔记",
+                "topic": "运维",
+                "content": "初始内容。",
+                "mode": "overwrite",
+                "use_llm": False,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/notes",
+            json={
+                "title": "透传测试笔记",
+                "content": "省略 topic 追加。",
+                "mode": "append",
+                "use_llm": False,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/notes",
+            json={
+                "title": "透传测试笔记",
+                "topic": "",
+                "content": "空字符串 topic 追加。",
+                "mode": "append",
+                "use_llm": False,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/notes",
+            json={
+                "title": "透传测试笔记",
+                "topic": "   ",
+                "content": "空白 topic 追加。",
+                "mode": "append",
+                "use_llm": False,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/notes",
+            json={
+                "title": "透传测试笔记",
+                "topic": " 架构 ",
+                "content": "显式新 topic。",
+                "mode": "append",
+                "use_llm": False,
+            },
+        ).status_code
+        == 200
+    )
+
+    assert recorded_topics == ["运维", None, None, None, "架构"]
+
+
+def test_web_console_non_blocking_threadpool_routes(fake_llm_config: KBConfig) -> None:
+    fake_llm = FakeLLMClient(fake_llm_config)
+    service = KnowledgeBaseService(fake_llm_config, llm=fake_llm)
+    service.init_workspace()
+
+    main_thread_id = threading.get_ident()
+    search_entered = threading.Event()
+    release_search = threading.Event()
+    ingest_entered = threading.Event()
+    release_ingest = threading.Event()
+    observed_threads: dict[str, int] = {}
+
+    orig_search = service.search
+    orig_ingest = service.ingest_path
+
+    def blocking_search(**kwargs: object) -> dict[str, object]:
+        observed_threads["search"] = threading.get_ident()
+        search_entered.set()
+        assert release_search.wait(timeout=5.0)
+        return orig_search(**kwargs)  # type: ignore[arg-type]
+
+    def blocking_ingest(**kwargs: object) -> dict[str, object]:
+        observed_threads["ingest"] = threading.get_ident()
+        ingest_entered.set()
+        assert release_ingest.wait(timeout=5.0)
+        return orig_ingest(**kwargs)  # type: ignore[arg-type]
+
+    service.search = blocking_search  # type: ignore[method-assign]
+    service.ingest_path = blocking_ingest  # type: ignore[method-assign]
+    app = create_web_app(fake_llm_config, service=service)
+
+    async def exercise_concurrency() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            # 1) Sync route (api_search) must run in worker threadpool without blocking /api/status
+            search_task = asyncio.create_task(ac.get("/api/search?q=oom&rerank=false"))
+            for _ in range(200):
+                if search_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert search_entered.is_set()
+
+            status_during_search = await ac.get("/api/status")
+            assert status_during_search.status_code == 200
+            release_search.set()
+            search_resp = await search_task
+            assert search_resp.status_code == 200
+
+            # 2) Async POST route (api_ingest) must offload kb.ingest_path to worker threadpool
+            ingest_task = asyncio.create_task(ac.post("/api/ingest", json={"use_llm": False}))
+            for _ in range(200):
+                if ingest_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert ingest_entered.is_set()
+
+            status_during_ingest = await ac.get("/api/status")
+            assert status_during_ingest.status_code == 200
+            release_ingest.set()
+            ingest_resp = await ingest_task
+            assert ingest_resp.status_code == 200
+
+    asyncio.run(exercise_concurrency())
+    assert observed_threads["search"] != main_thread_id
+    assert observed_threads["ingest"] != main_thread_id

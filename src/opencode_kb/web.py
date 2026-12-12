@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
@@ -81,7 +82,7 @@ def create_web_app(
     cfg = config or load_config()
     kb = service or KnowledgeBaseService(cfg)
 
-    async def index_page(_: Request) -> Response:
+    def index_page(_: Request) -> Response:
         html_path = _STATIC_DIR / "index.html"
         if not html_path.is_file():
             return _err("前端页面资源缺失。", status_code=500)
@@ -90,7 +91,7 @@ def create_web_app(
             media_type="text/html; charset=utf-8",
         )
 
-    async def static_asset(request: Request) -> Response:
+    def static_asset(request: Request) -> Response:
         filename = request.path_params.get("filename", "")
         media_type = _ALLOWED_STATIC_ASSETS.get(filename)
         if media_type is None:
@@ -103,7 +104,7 @@ def create_web_app(
             media_type=media_type,
         )
 
-    async def kb_asset(request: Request) -> Response:
+    def kb_asset(request: Request) -> Response:
         raw_rel = request.path_params.get("asset_path", "")
         resolved = kb.resolve_asset_path(raw_rel)
         if resolved is None:
@@ -111,10 +112,10 @@ def create_web_app(
         mime, _ = mimetypes.guess_type(str(resolved))
         return FileResponse(str(resolved), media_type=mime or "application/octet-stream")
 
-    async def api_status(_: Request) -> JSONResponse:
+    def api_status(_: Request) -> JSONResponse:
         return JSONResponse(kb.status())
 
-    async def api_topics(_: Request) -> JSONResponse:
+    def api_topics(_: Request) -> JSONResponse:
         return JSONResponse(
             {
                 "topics": kb.storage.list_topics(),
@@ -122,7 +123,7 @@ def create_web_app(
             }
         )
 
-    async def api_docs(request: Request) -> JSONResponse:
+    def api_docs(request: Request) -> JSONResponse:
         qp = request.query_params
         topic = qp.get("topic") or None
         tag = qp.get("tag") or None
@@ -130,7 +131,7 @@ def create_web_app(
         limit = _parse_int_param(qp.get("limit"), default=50, minimum=1, maximum=500)
         return JSONResponse(kb.list_docs(topic=topic, tag=tag, only_notes=only_notes, limit=limit))
 
-    async def api_search(request: Request) -> JSONResponse:
+    def api_search(request: Request) -> JSONResponse:
         qp = request.query_params
         q = (qp.get("q") or "").strip()
         if not q:
@@ -162,7 +163,7 @@ def create_web_app(
         result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return JSONResponse(result)
 
-    async def api_read_doc(request: Request) -> JSONResponse:
+    def api_read_doc(request: Request) -> JSONResponse:
         doc_id = urllib.parse.unquote(request.path_params.get("doc_id", "")).strip()
         if not doc_id:
             return _err("缺少文档编号（doc_id）。", status_code=400)
@@ -185,7 +186,8 @@ def create_web_app(
 
         title = str(payload.get("title") or "")
         content = str(payload.get("content") or "")
-        topic = str(payload.get("topic") or "经验沉淀")
+        raw_topic = payload.get("topic")
+        topic: str | None = (str(raw_topic).strip() or None) if raw_topic is not None else None
         raw_tags = payload.get("tags") or []
         if isinstance(raw_tags, str):
             tags = [t.strip() for t in raw_tags.replace("，", ",").split(",") if t.strip()]
@@ -197,7 +199,8 @@ def create_web_app(
         use_llm = bool(payload.get("use_llm", True))
 
         try:
-            res = kb.save_note(
+            res = await run_in_threadpool(
+                kb.save_note,
                 title=title,
                 content=content,
                 topic=topic,
@@ -209,7 +212,7 @@ def create_web_app(
         except ValueError as exc:
             return _err(str(exc), status_code=400)
 
-    async def api_delete_doc(request: Request) -> JSONResponse:
+    def api_delete_doc(request: Request) -> JSONResponse:
         doc_id = urllib.parse.unquote(request.path_params.get("doc_id", "")).strip()
         if not doc_id:
             return _err("缺少要删除的文档编号。", status_code=400)
@@ -230,7 +233,12 @@ def create_web_app(
         force = bool(payload.get("force", False))
         use_llm = bool(payload.get("use_llm", True))
         try:
-            res = kb.ingest_path(target_path=target, force=force, use_llm=use_llm)
+            res = await run_in_threadpool(
+                kb.ingest_path,
+                target_path=target,
+                force=force,
+                use_llm=use_llm,
+            )
             return JSONResponse(res)
         except FileNotFoundError as exc:
             return _err(str(exc), status_code=404)
@@ -242,11 +250,38 @@ def create_web_app(
         filename = urllib.parse.unquote(raw_name).strip()
         force = _parse_bool_param(request.query_params.get("force"), default=False)
         use_llm = _parse_bool_param(request.query_params.get("use_llm"), default=True)
-        body = await request.body()
+
+        max_upload_mb = kb.config.web.max_upload_mb
+        max_upload_bytes = max_upload_mb * 1024 * 1024
+
+        raw_content_length = request.headers.get("content-length")
+        if raw_content_length is not None:
+            try:
+                content_length = int(raw_content_length.strip())
+            except ValueError:
+                content_length = None
+            if content_length is not None and content_length > max_upload_bytes:
+                return _err(
+                    f"文件体积超出上限（最大允许 {max_upload_mb} MB）。",
+                    status_code=413,
+                )
+
+        body_buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(body_buf) + len(chunk) > max_upload_bytes:
+                return _err(
+                    f"文件体积超出上限（最大允许 {max_upload_mb} MB）。",
+                    status_code=413,
+                )
+            body_buf.extend(chunk)
+
         try:
-            res = kb.upload_and_ingest(
+            res = await run_in_threadpool(
+                kb.upload_and_ingest,
                 filename=filename,
-                data=body,
+                data=bytes(body_buf),
                 force=force,
                 use_llm=use_llm,
             )
@@ -258,7 +293,7 @@ def create_web_app(
         except Exception as exc:
             return _err(f"上传入库失败：{exc}", status_code=500)
 
-    async def api_wiki(request: Request) -> JSONResponse:
+    def api_wiki(request: Request) -> JSONResponse:
         qp = request.query_params
         topic = qp.get("topic") or None
         max_chars = _parse_int_param(
@@ -277,9 +312,10 @@ def create_web_app(
         terms = [str(t).strip() for t in payload["terms"] if str(t).strip()]
         if not terms:
             return _err("请至少输入一个有效专有名词。", status_code=400)
-        return JSONResponse(kb.add_custom_terms(terms))
+        res = await run_in_threadpool(kb.add_custom_terms, terms)
+        return JSONResponse(res)
 
-    async def api_prune(_: Request) -> JSONResponse:
+    def api_prune(_: Request) -> JSONResponse:
         return JSONResponse(kb.prune_missing())
 
     async def api_rebuild(request: Request) -> JSONResponse:
@@ -288,12 +324,13 @@ def create_web_app(
         except Exception:
             payload = {}
         use_llm = bool(payload.get("use_llm", False)) if isinstance(payload, dict) else False
-        return JSONResponse(kb.rebuild_index(use_llm=use_llm))
+        res = await run_in_threadpool(kb.rebuild_index, use_llm=use_llm)
+        return JSONResponse(res)
 
-    async def api_clear_failures(_: Request) -> JSONResponse:
+    def api_clear_failures(_: Request) -> JSONResponse:
         return JSONResponse(kb.clear_failures())
 
-    async def api_doctor(request: Request) -> JSONResponse:
+    def api_doctor(request: Request) -> JSONResponse:
         check_llm = _parse_bool_param(request.query_params.get("check_llm"), default=False)
         return JSONResponse(kb.doctor(check_llm=check_llm))
 
