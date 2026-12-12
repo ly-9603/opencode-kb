@@ -1,4 +1,4 @@
-"""End-to-end ingestion, read-write note loop, lifecycle management, rebuild, and diagnostics."""
+"""End-to-end ingestion, upload, read-write note loop, lifecycle management, and diagnostics."""
 
 from __future__ import annotations
 
@@ -15,7 +15,13 @@ from typing import Any
 import yaml
 
 from opencode_kb.chunker import chunk_markdown
-from opencode_kb.config import KBConfig, atomic_write_text, safe_slug, to_posix_rel
+from opencode_kb.config import (
+    KBConfig,
+    atomic_write_bytes,
+    atomic_write_text,
+    safe_slug,
+    to_posix_rel,
+)
 from opencode_kb.llm_client import DocumentEnrichment, LLMClient
 from opencode_kb.parsers import SUPPORTED_EXTENSIONS, parse_file, split_frontmatter
 from opencode_kb.search import HybridSearcher
@@ -29,6 +35,10 @@ _SKIP_DIR_NAMES = frozenset({".kb", ".git", "__pycache__", "node_modules", ".ven
 _HEADING_LINE_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+
+
+class UploadTooLargeError(ValueError):
+    """Raised when an uploaded file exceeds web.max_upload_mb."""
 
 
 class KnowledgeBaseService:
@@ -75,7 +85,6 @@ class KnowledgeBaseService:
         if not self.config.config_file_path.is_file():
             cfg_dump = self.config.model_dump(mode="json")
             cfg_dump.pop("kb_root", None)
-            # Never persist secrets resolved from environment variables into kb_config.yaml
             if isinstance(cfg_dump.get("llm"), dict):
                 cfg_dump["llm"]["api_key"] = ""
             if isinstance(cfg_dump.get("embedding"), dict):
@@ -203,7 +212,7 @@ class KnowledgeBaseService:
         if target.is_file():
             return [target] if target.suffix.lower() in SUPPORTED_EXTENSIONS else []
         if not target.is_dir():
-            raise FileNotFoundError(f"Path not found: {target}")
+            raise FileNotFoundError(f"找不到目标路径：{target}")
 
         collected: list[Path] = []
         for item in sorted(target.rglob("*")):
@@ -232,6 +241,56 @@ class KnowledgeBaseService:
             return True
         except ValueError:
             return False
+
+    def resolve_asset_path(self, rel_path: str) -> Path | None:
+        """Safely resolve an extracted asset image path inside docs/assets/."""
+        norm = rel_path.replace("\\", "/").strip().lstrip("/")
+        for prefix in ("docs/assets/", "assets/"):
+            if norm.startswith(prefix):
+                norm = norm[len(prefix) :]
+                break
+        if not norm:
+            return None
+        candidate = (self.config.assets_dir / norm).resolve()
+        if not self._is_under_dir(candidate, self.config.assets_dir):
+            return None
+        if not candidate.is_file():
+            return None
+        return candidate
+
+    def upload_and_ingest(
+        self,
+        filename: str,
+        data: bytes,
+        force: bool = False,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        """Save an uploaded file safely into raw/ and run incremental ingestion."""
+        clean_name = Path(filename.strip()).name
+        if not clean_name:
+            raise ValueError("文件名不能为空，请选择需要入库的文件。")
+        if not data:
+            raise ValueError("上传的文件内容为空。")
+
+        max_bytes = self.config.web.max_upload_mb * 1024 * 1024
+        if len(data) > max_bytes:
+            raise UploadTooLargeError(
+                f"文件体积超出上限（最大允许 {self.config.web.max_upload_mb} MB）。"
+            )
+
+        ext = Path(clean_name).suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            raise ValueError(
+                f"暂不支持 {ext or '无后缀'} 文件。目前支持 PDF、Word、PPT、Excel、Markdown 及常见代码/文本文件。"
+            )
+
+        self.init_workspace()
+        safe_name = f"{safe_slug(Path(clean_name).stem, max_len=80)}{ext}"
+        dest = self.config.raw_dir / safe_name
+        atomic_write_bytes(dest, data)
+        result = self.ingest_path(target_path=dest, force=force, use_llm=use_llm)
+        result["saved_raw_path"] = to_posix_rel(dest, self.config.kb_root)
+        return result
 
     def ingest_path(
         self,
@@ -402,13 +461,15 @@ class KnowledgeBaseService:
     ) -> dict[str, Any]:
         """Save, overwrite, or append an experience note, index it, and refresh the Wiki."""
         if mode not in {"overwrite", "append"}:
-            raise ValueError(f"Unsupported save_note mode: {mode} (expected 'overwrite' or 'append')")
+            raise ValueError("写入模式仅支持覆盖（overwrite）或追加（append）。")
 
         self.init_workspace()
         self.tokenizer.reload_if_changed()
         clean_title = title.strip()
         if not clean_title:
-            raise ValueError("Note title cannot be empty")
+            raise ValueError("笔记标题不能为空。")
+        if not content.strip():
+            raise ValueError("笔记正文不能为空。")
         clean_topic = (topic or "经验沉淀").strip() or "经验沉淀"
         clean_tags = [t.strip() for t in (tags or []) if t.strip()]
 
@@ -509,8 +570,7 @@ class KnowledgeBaseService:
         }
 
     @staticmethod
-    def _extract_section(body: str, section_query: str) -> tuple[str | None, list[str]]:
-        lines = body.splitlines()
+    def _scan_headings(lines: list[str]) -> list[tuple[int, int, str, str]]:
         in_fence = False
         fence_char = ""
         fence_len = 0
@@ -543,6 +603,12 @@ class KnowledgeBaseService:
                 path = " > ".join(item[1] for item in heading_stack)
                 headings_meta.append((idx, level, text, path))
 
+        return headings_meta
+
+    @classmethod
+    def _extract_section(cls, body: str, section_query: str) -> tuple[str | None, list[str]]:
+        lines = body.splitlines()
+        headings_meta = cls._scan_headings(lines)
         available = [item[3] for item in headings_meta]
         needle = section_query.strip().lower()
         match_item: tuple[int, int, str, str] | None = None
@@ -578,17 +644,20 @@ class KnowledgeBaseService:
         """Read full canonical Markdown or a specific heading section for a document."""
         doc = self.storage.find_doc_flexible(doc_id)
         if doc is None:
-            return {"found": False, "error": f"未找到文档或笔记: {doc_id}"}
+            return {"found": False, "error": f"找不到编号或标题为“{doc_id}”的文档或笔记。"}
 
         md_file = self.config.kb_root / doc["md_path"]
         if not md_file.is_file():
-            return {"found": False, "error": f"索引记录存在但文件缺失: {doc['md_path']}"}
+            return {
+                "found": False,
+                "error": f"索引中存在记录，但磁盘上已找不到对应文件（{doc['md_path']}）。建议执行一次失效记录清理。",
+            }
 
         raw_md = md_file.read_text(encoding="utf-8", errors="replace")
         _, body = split_frontmatter(raw_md)
 
         selected_text = body.strip()
-        available_sections: list[str] = []
+        available_sections = [item[3] for item in self._scan_headings(body.splitlines())]
         section_found = True
 
         if section and section.strip():
@@ -603,7 +672,7 @@ class KnowledgeBaseService:
         if max_chars > 0 and len(selected_text) > max_chars:
             selected_text = (
                 selected_text[:max_chars].rstrip()
-                + "\n\n...*(已达到单次读取长度上限，建议指定 section 分章节读取)*"
+                + "\n\n...*(已达到单次读取长度上限，建议选择具体章节分段阅读)*"
             )
             truncated = True
 
@@ -613,9 +682,13 @@ class KnowledgeBaseService:
             "title": doc["title"],
             "topic": doc["topic"],
             "tags": doc["tags"],
+            "is_note": doc["is_note"],
+            "source_type": doc["source_type"],
             "md_path": doc["md_path"],
             "source_path": doc["source_path"],
-            "assets": [str(self.config.kb_root / a) for a in doc["assets"]],
+            "updated_at": doc["updated_at"],
+            "assets": list(doc["assets"]),
+            "asset_paths": [str(self.config.kb_root / a) for a in doc["assets"]],
             "section": section,
             "section_found": section_found,
             "available_sections": available_sections,
@@ -684,11 +757,21 @@ class KnowledgeBaseService:
         ]
         return {"total": len(items), "items": items}
 
+    def list_tags(self) -> dict[str, Any]:
+        """List all indexed tags with document counts."""
+        tags = self.storage.list_tags()
+        return {"total": len(tags), "tags": tags}
+
+    def clear_failures(self) -> dict[str, Any]:
+        """Clear recorded ingestion failure log entries."""
+        cleared = self.storage.clear_failures()
+        return {"cleared": cleared}
+
     def delete_doc(self, doc_id: str, delete_files: bool = False) -> dict[str, Any]:
         """Delete a document or note from SQLite and optionally remove managed files."""
         doc = self.storage.find_doc_flexible(doc_id)
         if doc is None:
-            return {"deleted": False, "error": f"未找到文档或笔记: {doc_id}"}
+            return {"deleted": False, "error": f"找不到要删除的条目：{doc_id}"}
 
         resolved_id = str(doc["doc_id"])
         self.storage.delete_document(resolved_id)
@@ -852,7 +935,21 @@ class KnowledgeBaseService:
         """Run diagnostic health checks on runtime dependencies, SQLite integrity, and LLM."""
         integrity_ok, integrity_msg = self.storage.check_integrity()
         deps: dict[str, bool] = {}
-        for mod in ("mcp", "openai", "httpx", "pdfplumber", "pypdfium2", "docx", "pptx", "openpyxl", "yaml", "PIL", "jieba"):
+        for mod in (
+            "mcp",
+            "openai",
+            "httpx",
+            "starlette",
+            "uvicorn",
+            "pdfplumber",
+            "pypdfium2",
+            "docx",
+            "pptx",
+            "openpyxl",
+            "yaml",
+            "PIL",
+            "jieba",
+        ):
             try:
                 importlib.import_module(mod)
                 deps[mod] = True

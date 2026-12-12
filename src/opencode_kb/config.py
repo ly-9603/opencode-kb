@@ -32,10 +32,10 @@ class LLMConfig(BaseModel):
     api_key: str = ""
     api_key_env: str = "DEEPSEEK_API_KEY"
     model: str = "DeepSeek-V4.1-Flash-1017"
-    timeout_seconds: float = 90.0
-    max_retries: int = 3
-    retry_backoff_seconds: float = 1.0
-    max_concurrent_pages: int = 4
+    timeout_seconds: float = Field(default=90.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=1)
+    retry_backoff_seconds: float = Field(default=1.0, ge=0.0)
+    max_concurrent_pages: int = Field(default=4, ge=1)
     enable_visual_pdf: bool = True
     enable_enrichment: bool = True
     enable_rerank: bool = True
@@ -46,34 +46,34 @@ class LLMConfig(BaseModel):
 class PDFConfig(BaseModel):
     """Configuration for PDF text extraction vs. visual page routing."""
 
-    min_text_chars_per_page: int = 80
+    min_text_chars_per_page: int = Field(default=80, ge=0)
     visual_if_images: bool = True
-    min_image_width: float = 120.0
-    min_image_height: float = 80.0
-    min_image_area_ratio: float = 0.03
+    min_image_width: float = Field(default=120.0, ge=0.0)
+    min_image_height: float = Field(default=80.0, ge=0.0)
+    min_image_area_ratio: float = Field(default=0.03, ge=0.0, le=1.0)
     enable_vector_diagram_detection: bool = True
-    min_vector_primitives: int = 35
-    render_scale: float = 1.8
+    min_vector_primitives: int = Field(default=35, ge=1)
+    render_scale: float = Field(default=1.8, gt=0.2)
 
 
 class ChunkingConfig(BaseModel):
     """Configuration for markdown-aware chunking."""
 
-    max_chars: int = 1400
-    overlap_chars: int = 180
+    max_chars: int = Field(default=1400, ge=200)
+    overlap_chars: int = Field(default=180, ge=0)
 
 
 class SearchConfig(BaseModel):
     """Configuration for hybrid RRF fusion and reranking."""
 
-    rrf_k: int = 60
-    rerank_candidates: int = 25
-    default_top_k: int = 8
-    max_chunks_per_doc: int = 2
-    and_boost_weight: float = 1.2
-    doc_channel_weight: float = 1.1
-    vector_channel_weight: float = 1.2
-    wiki_max_chars: int = 25000
+    rrf_k: int = Field(default=60, ge=1)
+    rerank_candidates: int = Field(default=25, ge=1)
+    default_top_k: int = Field(default=8, ge=1)
+    max_chunks_per_doc: int = Field(default=2, ge=1)
+    and_boost_weight: float = Field(default=1.2, ge=0.0)
+    doc_channel_weight: float = Field(default=1.1, ge=0.0)
+    vector_channel_weight: float = Field(default=1.2, ge=0.0)
+    wiki_max_chars: int = Field(default=25000, ge=1000)
 
 
 class EmbeddingHookConfig(BaseModel):
@@ -84,7 +84,15 @@ class EmbeddingHookConfig(BaseModel):
     api_key: str = ""
     api_key_env: str = "EMBEDDING_API_KEY"
     model: str = ""
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = Field(default=30.0, gt=0.0)
+
+
+class WebConfig(BaseModel):
+    """Configuration for the local zero-CDN Web Console."""
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=8182, ge=1, le=65535)
+    max_upload_mb: int = Field(default=50, ge=1)
 
 
 class KBConfig(BaseModel):
@@ -96,6 +104,7 @@ class KBConfig(BaseModel):
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     embedding: EmbeddingHookConfig = Field(default_factory=EmbeddingHookConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
 
     @property
     def raw_dir(self) -> Path:
@@ -160,13 +169,13 @@ def _parse_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def atomic_write_text(path: Path, content: str) -> None:
-    """Write UTF-8 text atomically via a sibling temp file and os.replace."""
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write binary payload atomically via a sibling temp file and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
     tmp_path = path.parent / tmp_name
     try:
-        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.write_bytes(data)
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -175,6 +184,11 @@ def atomic_write_text(path: Path, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file and os.replace."""
+    atomic_write_bytes(path, content.encode("utf-8"))
 
 
 def load_config(

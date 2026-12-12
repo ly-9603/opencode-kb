@@ -1,4 +1,4 @@
-"""Single-file SQLite storage with doc-level FTS5, chunk-level BM25+Trigram, and optional vectors."""
+"""Single-file SQLite storage (2.0 lean schema) with doc/chunk FTS5, trigram, and optional vectors."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 200
 
 
 def utc_now_iso() -> str:
@@ -47,7 +47,7 @@ def _cosine_similarity(a: array.array, a_norm: float, b: array.array) -> float:
 
 
 class KBStorage:
-    """Manages SQLite persistence, FTS5 doc/chunk BM25, trigram, and optional vector indexes."""
+    """Manages SQLite persistence, lean 2.0 FTS5 doc/chunk BM25, trigram, and vector indexes."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -94,6 +94,8 @@ class KBStorage:
                     ON documents(source_path);
                 CREATE INDEX IF NOT EXISTS idx_documents_topic
                     ON documents(topic);
+                CREATE INDEX IF NOT EXISTS idx_documents_updated_at
+                    ON documents(updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS chunks (
                     chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,9 +124,6 @@ class KBStorage:
                     doc_id UNINDEXED,
                     title_tok,
                     section_tok,
-                    summary_tok,
-                    synonyms_tok,
-                    questions_tok,
                     content_tok
                 );
 
@@ -155,42 +154,7 @@ class KBStorage:
                 );
                 """
             )
-
-            ver_row = conn.execute("PRAGMA user_version;").fetchone()
-            user_ver = int(ver_row[0]) if ver_row else 0
-            if user_ver < _SCHEMA_VERSION:
-                self._migrate_v1_to_v2(conn)
-                conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
-
-    def _migrate_v1_to_v2(self, conn: sqlite3.Connection) -> None:
-        doc_count_row = conn.execute("SELECT COUNT(*) FROM documents").fetchone()
-        docs_fts_row = conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()
-        doc_count = int(doc_count_row[0]) if doc_count_row else 0
-        docs_fts_count = int(docs_fts_row[0]) if docs_fts_row else 0
-        if doc_count > 0 and docs_fts_count == 0:
-            from opencode_kb.tokenizer import HybridTokenizer
-
-            tok = HybridTokenizer()
-            rows = conn.execute(
-                "SELECT doc_id, title, tags_json, summary, synonyms, hypothetical_questions FROM documents"
-            ).fetchall()
-            for r in rows:
-                tags_list = json.loads(r["tags_json"] or "[]")
-                tags_text = " ".join(str(t) for t in tags_list)
-                conn.execute(
-                    """
-                    INSERT INTO docs_fts (doc_id, title_tok, tags_tok, summary_tok, synonyms_tok, questions_tok)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(r["doc_id"]),
-                        tok.tokenize_for_index(str(r["title"] or "")),
-                        tok.tokenize_for_index(tags_text),
-                        tok.tokenize_for_index(str(r["summary"] or "")),
-                        tok.tokenize_for_index(str(r["synonyms"] or "")),
-                        tok.tokenize_for_index(str(r["hypothetical_questions"] or "")),
-                    ),
-                )
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
 
     @staticmethod
     def _row_to_doc(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -278,6 +242,19 @@ class KBStorage:
                 FROM documents
                 GROUP BY topic
                 ORDER BY doc_count DESC, topic ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_tags(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT MIN(trim(value)) AS tag, COUNT(DISTINCT d.doc_id) AS doc_count
+                FROM documents d, json_each(d.tags_json)
+                WHERE trim(value) != ''
+                GROUP BY lower(trim(value))
+                ORDER BY doc_count DESC, lower(trim(value)) ASC
                 """
             ).fetchall()
             return [dict(r) for r in rows]
@@ -390,22 +367,16 @@ class KBStorage:
                 chunk_id = int(cur.lastrowid)
                 inserted_chunk_ids.append(chunk_id)
 
-                # Store doc-level enrichment tokens only on chunk 0 to avoid multi-chunk inflation
                 conn.execute(
                     """
-                    INSERT INTO chunks_fts (
-                        chunk_id, doc_id, title_tok, section_tok,
-                        summary_tok, synonyms_tok, questions_tok, content_tok
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO chunks_fts (chunk_id, doc_id, title_tok, section_tok, content_tok)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
                     (
                         chunk_id,
                         doc_id,
                         title_tok,
                         str(chunk.get("section_tok", "")),
-                        summary_tok if c_idx == 0 else "",
-                        synonyms_tok if c_idx == 0 else "",
-                        questions_tok if c_idx == 0 else "",
                         str(chunk.get("content_tok", "")),
                     ),
                 )
@@ -482,6 +453,11 @@ class KBStorage:
                 "SELECT source_path, error, failed_at FROM ingest_failures ORDER BY failed_at DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def clear_failures(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM ingest_failures")
+            return int(cur.rowcount or 0)
 
     def search_docs_fts(
         self,
@@ -563,7 +539,7 @@ class KBStorage:
                 d.source_path,
                 d.summary,
                 d.is_note,
-                bm25(chunks_fts, 0.0, 0.0, 6.0, 4.0, 3.0, 5.0, 5.0, 1.0) AS bm25_score
+                bm25(chunks_fts, 0.0, 0.0, 5.0, 4.0, 1.0) AS bm25_score
             FROM chunks_fts
             JOIN chunks c ON c.chunk_id = chunks_fts.chunk_id
             JOIN documents d ON d.doc_id = c.doc_id

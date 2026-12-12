@@ -85,6 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--notes-only", action="store_true", help="List only notes")
     p_list.add_argument("--limit", type=int, default=50, help="Max items")
 
+    p_tags = sub.add_parser("tags", help="List all indexed tags and counts")
+    add_common_flags(p_tags)
+
     p_del = sub.add_parser("delete", help="Delete a document or note from the index")
     add_common_flags(p_del)
     p_del.add_argument("doc_id", help="Document ID, relative md_path, or title")
@@ -96,6 +99,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prune = sub.add_parser("prune", help="Prune stale records and orphaned assets")
     add_common_flags(p_prune)
+
+    p_clear_fail = sub.add_parser("clear-failures", help="Clear recorded ingestion failures")
+    add_common_flags(p_clear_fail)
 
     p_term = sub.add_parser("add-term", help="Add custom terms to .kb/custom_dict.txt")
     add_common_flags(p_term)
@@ -118,6 +124,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8181)
 
+    p_ui = sub.add_parser("ui", help="Run local zero-CDN Web Console")
+    add_common_flags(p_ui)
+    p_ui.add_argument("--host", default=None, help="Bind host (default from config: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8182)")
+    p_ui.add_argument("--open", action="store_true", help="Open Web Console in default browser")
+
     return parser
 
 
@@ -131,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         mcp = create_mcp_server(config=cfg, host=args.host, port=args.port)
         mcp.run(transport=args.transport)
+        return 0
+
+    if args.command == "ui":
+        from opencode_kb.web import run_web_console
+
+        run_web_console(cfg, host=args.host, port=args.port, open_browser=args.open)
         return 0
 
     service = KnowledgeBaseService(cfg)
@@ -204,6 +222,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "tags":
+        _print_json(service.list_tags())
+        return 0
+
     if args.command == "delete":
         res = service.delete_doc(doc_id=args.doc_id, delete_files=args.delete_files)
         _print_json(res)
@@ -211,6 +233,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "prune":
         _print_json(service.prune_missing())
+        return 0
+
+    if args.command == "clear-failures":
+        _print_json(service.clear_failures())
         return 0
 
     if args.command == "add-term":
