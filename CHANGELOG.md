@@ -3,6 +3,24 @@
 All notable changes to `opencode-kb` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to Semantic Versioning.
 
+## [2.2.0] - 2026-12-13
+
+### Added
+- **10-Tool Multimodal MCP Server, Resources & Prompts**: added `kb_read_asset(asset_path)` returning MCP `Image` payloads for extracted architectural diagrams/scanned pages and `kb_update_doc(doc_id, topic?, tags?, summary?)` for metadata updates; added 3 `kb://` resources/templates (`kb://wiki/index`, `kb://wiki/tags`, `kb://doc/{doc_id}`) and 2 structured prompts (`kb_research_topic`, `kb_capture_troubleshooting_note`).
+- **Workflow CLI Suite**: added `update-doc`, `enrich`, `lint`, `init-opencode`, and polling `watch` subcommands to streamline intranet batch curation and `opencode` workspace bootstrapping.
+- **Pure-Stdlib Extra Parsers**: added native parsers for `.html`/`.htm` (stripping `<script>`/`<style>` while preserving headings, code, and tables), `.csv`/`.tsv`, `.xml`, and `.log`.
+- **Local Web Security & Workbench APIs**: added local `Host` allowlist (`127.0.0.1`/`localhost`/`::1` and non-wildcard bound host) plus mutating `Origin`/`Sec-Fetch-Site: cross-site` `403` CSRF protection, `POST /api/ingest` path boundary checks against `kb_root` + `web.allowed_ingest_roots`, and new `PATCH /api/doc/{doc_id}`, `POST /api/lint`, and `POST /api/enrich` routes.
+- **Workbench UI Upgrades (`opencode-kb ui`)**: added inline metadata editor modal (`#edit-meta-dialog`), diagram lightbox modal (`#lightbox-dialog`), rebuild confirmation modal (`#rebuild-dialog`), one-click code block copy toolbar, scrollable wide Markdown tables, `<mark>` search term highlights, URL hash state sync, and structured Chinese summary cards for Ops/Doctor/Lint/Enrich with collapsed raw JSON `<details>`.
+- **Jieba CI Verification**: added `test-jieba` GitHub Actions job installing `.[cn,dev]` alongside the 4-cell Windows/Linux Python matrix.
+
+### Changed
+- **Storage & Indexing Performance**: reused search SQLite connections in `storage.py`, batched write transactions, switched FTS5 cleanup to `rowid`-indexed deletes, and added two-phase vector search.
+- **Retrieval Quality & Chunking**: prepended zero-cost `[title > section]` context during chunk indexing, filtered rerank noise candidates, enabled weak-hit auto-expansion alongside zero-hit expansion, refined C++/C#/.NET tokenization, and preserved balanced variable-length code fences when splitting chunks.
+- **Core Hardening & Workflow Services**: added UTF-8 byte-safe slug truncation, Windows reserved-name guards, `kb_root` symlink/containment safety checks, and frontmatter metadata writeback on rebuild.
+
+### Fixed
+- **Parsers & LLM Resilience**: fixed PDF vision heading demotion so section slicing (e.g., `第 1 页`) remains intact, improved XLSX empty-row skipping and PPTX `PicturePlaceholder` image extraction, fixed embedded JSON extraction inside code fences, and prevented CJK query tokenization bleed.
+
 ## [2.1.0] - 2026-12-12
 
 ### Added
