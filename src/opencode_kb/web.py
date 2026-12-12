@@ -1,0 +1,346 @@
+"""Zero-CDN local Starlette Web Console & HTTP API for opencode-kb."""
+
+from __future__ import annotations
+
+import logging
+import mimetypes
+import threading
+import time
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Route
+
+from opencode_kb.config import KBConfig, load_config
+from opencode_kb.pipeline import KnowledgeBaseService, UploadTooLargeError
+
+logger = logging.getLogger(__name__)
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_ALLOWED_STATIC_ASSETS = {
+    "theme-init.js": "application/javascript; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+    "styles.css": "text/css; charset=utf-8",
+}
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "img-src 'self' data:; "
+        "style-src 'self'; "
+        "script-src 'self'; "
+        "connect-src 'self'; "
+        "base-uri 'none'; "
+        "form-action 'self'"
+    ),
+}
+
+
+class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        for key, value in _SECURITY_HEADERS.items():
+            response.headers.setdefault(key, value)
+        return response
+
+
+def _parse_bool_param(val: str | None, default: bool = False) -> bool:
+    if val is None or val == "":
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_int_param(val: str | None, default: int, *, minimum: int = 1, maximum: int = 500) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        parsed = int(val)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _err(message: str, status_code: int = 400) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=status_code)
+
+
+def create_web_app(
+    config: KBConfig | None = None,
+    service: KnowledgeBaseService | None = None,
+) -> Starlette:
+    """Build the Starlette Web Console ASGI application."""
+    cfg = config or load_config()
+    kb = service or KnowledgeBaseService(cfg)
+
+    async def index_page(_: Request) -> Response:
+        html_path = _STATIC_DIR / "index.html"
+        if not html_path.is_file():
+            return _err("前端页面资源缺失。", status_code=500)
+        return Response(
+            content=html_path.read_text(encoding="utf-8"),
+            media_type="text/html; charset=utf-8",
+        )
+
+    async def static_asset(request: Request) -> Response:
+        filename = request.path_params.get("filename", "")
+        media_type = _ALLOWED_STATIC_ASSETS.get(filename)
+        if media_type is None:
+            return _err("请求的静态资源不存在。", status_code=404)
+        file_path = _STATIC_DIR / filename
+        if not file_path.is_file():
+            return _err("请求的静态资源未找到。", status_code=404)
+        return Response(
+            content=file_path.read_text(encoding="utf-8"),
+            media_type=media_type,
+        )
+
+    async def kb_asset(request: Request) -> Response:
+        raw_rel = request.path_params.get("asset_path", "")
+        resolved = kb.resolve_asset_path(raw_rel)
+        if resolved is None:
+            return _err("找不到请求的附图文件。", status_code=404)
+        mime, _ = mimetypes.guess_type(str(resolved))
+        return FileResponse(str(resolved), media_type=mime or "application/octet-stream")
+
+    async def api_status(_: Request) -> JSONResponse:
+        return JSONResponse(kb.status())
+
+    async def api_topics(_: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "topics": kb.storage.list_topics(),
+                "tags": kb.storage.list_tags(),
+            }
+        )
+
+    async def api_docs(request: Request) -> JSONResponse:
+        qp = request.query_params
+        topic = qp.get("topic") or None
+        tag = qp.get("tag") or None
+        only_notes = _parse_bool_param(qp.get("only_notes"), default=False)
+        limit = _parse_int_param(qp.get("limit"), default=50, minimum=1, maximum=500)
+        return JSONResponse(kb.list_docs(topic=topic, tag=tag, only_notes=only_notes, limit=limit))
+
+    async def api_search(request: Request) -> JSONResponse:
+        qp = request.query_params
+        q = (qp.get("q") or "").strip()
+        if not q:
+            return _err("请输入检索关键词或报错码。", status_code=400)
+
+        extra_terms: list[str] = []
+        for raw_extra in qp.getlist("extra"):
+            for part in raw_extra.replace("，", ",").split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    extra_terms.append(cleaned)
+
+        topic = qp.get("topic") or None
+        tag = qp.get("tag") or None
+        only_notes = _parse_bool_param(qp.get("only_notes"), default=False)
+        top_k = _parse_int_param(qp.get("top_k"), default=cfg.search.default_top_k, minimum=1, maximum=50)
+        rerank = _parse_bool_param(qp.get("rerank"), default=True)
+
+        t0 = time.perf_counter()
+        result = kb.search(
+            query=q,
+            extra_terms=extra_terms or None,
+            topic=topic,
+            tag=tag,
+            only_notes=only_notes,
+            top_k=top_k,
+            rerank=rerank,
+        )
+        result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return JSONResponse(result)
+
+    async def api_read_doc(request: Request) -> JSONResponse:
+        doc_id = urllib.parse.unquote(request.path_params.get("doc_id", "")).strip()
+        if not doc_id:
+            return _err("缺少文档编号（doc_id）。", status_code=400)
+        qp = request.query_params
+        section = qp.get("section") or None
+        max_chars = _parse_int_param(qp.get("max_chars"), default=30000, minimum=500, maximum=200000)
+        res = kb.read_doc(doc_id=doc_id, section=section, max_chars=max_chars)
+        if not res.get("found"):
+            return JSONResponse(res, status_code=404)
+        res["asset_urls"] = [f"/api/assets/{a}" for a in (res.get("assets") or [])]
+        return JSONResponse(res)
+
+    async def api_save_note(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            return _err("请求体必须是合法 JSON。", status_code=400)
+        if not isinstance(payload, dict):
+            return _err("请求体格式不正确。", status_code=400)
+
+        title = str(payload.get("title") or "")
+        content = str(payload.get("content") or "")
+        topic = str(payload.get("topic") or "经验沉淀")
+        raw_tags = payload.get("tags") or []
+        if isinstance(raw_tags, str):
+            tags = [t.strip() for t in raw_tags.replace("，", ",").split(",") if t.strip()]
+        elif isinstance(raw_tags, list):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        else:
+            tags = []
+        mode = str(payload.get("mode") or "overwrite")
+        use_llm = bool(payload.get("use_llm", True))
+
+        try:
+            res = kb.save_note(
+                title=title,
+                content=content,
+                topic=topic,
+                tags=tags,
+                use_llm=use_llm,
+                mode=mode,
+            )
+            return JSONResponse(res)
+        except ValueError as exc:
+            return _err(str(exc), status_code=400)
+
+    async def api_delete_doc(request: Request) -> JSONResponse:
+        doc_id = urllib.parse.unquote(request.path_params.get("doc_id", "")).strip()
+        if not doc_id:
+            return _err("缺少要删除的文档编号。", status_code=400)
+        delete_files = _parse_bool_param(request.query_params.get("delete_files"), default=False)
+        res = kb.delete_doc(doc_id=doc_id, delete_files=delete_files)
+        if not res.get("deleted"):
+            return JSONResponse(res, status_code=404)
+        return JSONResponse(res)
+
+    async def api_ingest(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            return _err("请求体格式不正确。", status_code=400)
+        target = payload.get("path") or None
+        force = bool(payload.get("force", False))
+        use_llm = bool(payload.get("use_llm", True))
+        try:
+            res = kb.ingest_path(target_path=target, force=force, use_llm=use_llm)
+            return JSONResponse(res)
+        except FileNotFoundError as exc:
+            return _err(str(exc), status_code=404)
+        except Exception as exc:
+            return _err(f"入库失败：{exc}", status_code=500)
+
+    async def api_upload(request: Request) -> JSONResponse:
+        raw_name = request.query_params.get("filename") or request.headers.get("X-Filename") or ""
+        filename = urllib.parse.unquote(raw_name).strip()
+        force = _parse_bool_param(request.query_params.get("force"), default=False)
+        use_llm = _parse_bool_param(request.query_params.get("use_llm"), default=True)
+        body = await request.body()
+        try:
+            res = kb.upload_and_ingest(
+                filename=filename,
+                data=body,
+                force=force,
+                use_llm=use_llm,
+            )
+            return JSONResponse(res)
+        except UploadTooLargeError as exc:
+            return _err(str(exc), status_code=413)
+        except ValueError as exc:
+            return _err(str(exc), status_code=400)
+        except Exception as exc:
+            return _err(f"上传入库失败：{exc}", status_code=500)
+
+    async def api_wiki(request: Request) -> JSONResponse:
+        qp = request.query_params
+        topic = qp.get("topic") or None
+        max_chars = _parse_int_param(
+            qp.get("max_chars"), default=cfg.search.wiki_max_chars, minimum=500, maximum=200000
+        )
+        content = kb.browse_wiki(topic=topic, max_chars=max_chars)
+        return JSONResponse({"topic": topic or "INDEX", "content": content})
+
+    async def api_terms(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            return _err("请求体必须是合法 JSON。", status_code=400)
+        if not isinstance(payload, dict) or not isinstance(payload.get("terms"), list):
+            return _err("请提供 terms 字符串数组。", status_code=400)
+        terms = [str(t).strip() for t in payload["terms"] if str(t).strip()]
+        if not terms:
+            return _err("请至少输入一个有效专有名词。", status_code=400)
+        return JSONResponse(kb.add_custom_terms(terms))
+
+    async def api_prune(_: Request) -> JSONResponse:
+        return JSONResponse(kb.prune_missing())
+
+    async def api_rebuild(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        use_llm = bool(payload.get("use_llm", False)) if isinstance(payload, dict) else False
+        return JSONResponse(kb.rebuild_index(use_llm=use_llm))
+
+    async def api_clear_failures(_: Request) -> JSONResponse:
+        return JSONResponse(kb.clear_failures())
+
+    async def api_doctor(request: Request) -> JSONResponse:
+        check_llm = _parse_bool_param(request.query_params.get("check_llm"), default=False)
+        return JSONResponse(kb.doctor(check_llm=check_llm))
+
+    routes = [
+        Route("/", index_page, methods=["GET"]),
+        Route("/assets/{filename:str}", static_asset, methods=["GET"]),
+        Route("/api/assets/{asset_path:path}", kb_asset, methods=["GET"]),
+        Route("/api/status", api_status, methods=["GET"]),
+        Route("/api/topics", api_topics, methods=["GET"]),
+        Route("/api/docs", api_docs, methods=["GET"]),
+        Route("/api/search", api_search, methods=["GET"]),
+        Route("/api/doc/{doc_id:path}", api_read_doc, methods=["GET"]),
+        Route("/api/doc/{doc_id:path}", api_delete_doc, methods=["DELETE"]),
+        Route("/api/notes", api_save_note, methods=["POST"]),
+        Route("/api/ingest", api_ingest, methods=["POST"]),
+        Route("/api/upload", api_upload, methods=["POST"]),
+        Route("/api/wiki", api_wiki, methods=["GET"]),
+        Route("/api/terms", api_terms, methods=["POST"]),
+        Route("/api/prune", api_prune, methods=["POST"]),
+        Route("/api/rebuild", api_rebuild, methods=["POST"]),
+        Route("/api/clear-failures", api_clear_failures, methods=["POST"]),
+        Route("/api/doctor", api_doctor, methods=["GET"]),
+    ]
+
+    app = Starlette(routes=routes)
+    app.add_middleware(_SecurityHeadersMiddleware)
+    return app
+
+
+def run_web_console(
+    config: KBConfig,
+    host: str | None = None,
+    port: int | None = None,
+    open_browser: bool = False,
+) -> None:
+    """Initialize workspace if needed and launch Uvicorn for the local Web Console."""
+    import uvicorn
+
+    kb = KnowledgeBaseService(config)
+    kb.init_workspace()
+    app = create_web_app(config=config, service=kb)
+
+    bind_host = host or config.web.host
+    bind_port = port or config.web.port
+    url = f"http://{bind_host}:{bind_port}/"
+
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    uvicorn.run(app, host=bind_host, port=bind_port, log_level="info")

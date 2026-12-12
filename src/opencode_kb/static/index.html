@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>opencode-kb 本地知识库</title>
+  <script src="/assets/theme-init.js"></script>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#search" class="brand" id="brand-link">opencode-kb</a>
+      <nav class="main-nav" aria-label="主工作区">
+        <button type="button" class="nav-link" data-view="search" aria-current="page">检索与精读</button>
+        <button type="button" class="nav-link" data-view="wiki">Wiki 地图</button>
+        <button type="button" class="nav-link" data-view="note">沉淀笔记</button>
+        <button type="button" class="nav-link" data-view="ops">入库与维护</button>
+      </nav>
+      <p class="header-summary" id="header-summary">正在读取索引状态…</p>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="知识分类导航">
+      <section class="rail-section">
+        <h2 class="rail-title">范围筛选</h2>
+        <div class="segmented" role="radiogroup" aria-label="条目范围">
+          <label class="seg-option">
+            <input type="radio" name="scope-filter" value="all" checked>
+            <span>全部条目</span>
+          </label>
+          <label class="seg-option">
+            <input type="radio" name="scope-filter" value="notes">
+            <span>仅看笔记</span>
+          </label>
+        </div>
+        <button type="button" class="text-action" id="clear-filters-btn" hidden>清除主题/标签筛选</button>
+      </section>
+
+      <section class="rail-section">
+        <h2 class="rail-title">按主题浏览</h2>
+        <ul class="filter-list" id="topic-list"></ul>
+      </section>
+
+      <section class="rail-section">
+        <h2 class="rail-title">按标签筛选</h2>
+        <ul class="filter-list" id="tag-list"></ul>
+      </section>
+    </aside>
+
+    <main class="workspace">
+      <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+
+      <!-- View 1: Search & Reader -->
+      <section id="view-search" class="view-section">
+        <h1 class="view-title">检索与精读</h1>
+        <form id="search-form" class="search-bar">
+          <div class="search-inputs">
+            <label class="field">
+              <span class="field-label">检索词或报错码</span>
+              <input type="search" id="search-query" name="q" placeholder="例如：K8s 内存溢出、ERR_NET_9042、refreshToken" autocomplete="off">
+            </label>
+            <label class="field field-extra">
+              <span class="field-label">补充同义词（可选，逗号分隔）</span>
+              <input type="text" id="search-extra" name="extra" placeholder="例如：OOM, cgroup" autocomplete="off">
+            </label>
+          </div>
+          <div class="search-actions">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="search-rerank" checked>
+              <span>启用 DeepSeek 精排（若内网模型在线）</span>
+            </label>
+            <button type="submit" class="btn-primary">搜索知识库</button>
+          </div>
+        </form>
+
+        <div class="split-workspace">
+          <section class="results-pane" aria-labelledby="results-heading">
+            <div class="pane-head">
+              <h2 id="results-heading">最近更新</h2>
+              <span id="results-meta" class="muted-meta"></span>
+            </div>
+            <ul id="results-list" class="results-list"></ul>
+          </section>
+
+          <section class="reader-pane" id="reader-panel" aria-labelledby="reader-title">
+            <div class="reader-head">
+              <div>
+                <h2 id="reader-title">在左侧选择一条记录开始精读</h2>
+                <p id="reader-meta" class="muted-meta"></p>
+              </div>
+              <button type="button" id="open-delete-btn" class="btn-danger-outline" hidden>删除此条目</button>
+            </div>
+
+            <div class="reader-tabs" id="reader-tabs" hidden>
+              <div class="tablist" focusgroup="tablist nomemory" aria-label="文档查看方式">
+                <button type="button" id="tab-content" aria-selected="true" focusgroupstart>原文精读</button>
+                <button type="button" id="tab-sections">章节目录</button>
+                <button type="button" id="tab-assets">关联截图</button>
+              </div>
+
+              <div role="tabpanel" id="panel-content" aria-labelledby="tab-content" tabindex="0">
+                <div class="panel-inner">
+                  <div class="section-filter-bar" id="active-section-bar" hidden>
+                    <span id="active-section-label"></span>
+                    <button type="button" class="text-action" id="show-full-doc-btn">查看完整全文</button>
+                  </div>
+                  <article id="doc-markdown" class="markdown-body"></article>
+                </div>
+              </div>
+
+              <div role="tabpanel" id="panel-sections" aria-labelledby="tab-sections" hidden="until-found">
+                <div class="panel-inner">
+                  <p class="hint-text">点击任意章节标题，直接定位阅读该章节全文。</p>
+                  <ul id="sections-list" class="sections-list"></ul>
+                </div>
+              </div>
+
+              <div role="tabpanel" id="panel-assets" aria-labelledby="tab-assets" hidden="until-found">
+                <div class="panel-inner">
+                  <div id="assets-gallery" class="assets-gallery"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- View 2: LLM-Wiki Map -->
+      <section id="view-wiki" class="view-section" hidden>
+        <h1 class="view-title">Wiki 知识地图</h1>
+        <div class="wiki-toolbar">
+          <div class="segmented" role="radiogroup" aria-label="Wiki 页面类型">
+            <label class="seg-option">
+              <input type="radio" name="wiki-mode" value="INDEX" checked>
+              <span>总览 INDEX</span>
+            </label>
+            <label class="seg-option">
+              <input type="radio" name="wiki-mode" value="TAGS">
+              <span>标签索引 TAGS</span>
+            </label>
+            <label class="seg-option">
+              <input type="radio" name="wiki-mode" value="TOPIC">
+              <span>按主题查看</span>
+            </label>
+          </div>
+          <label class="field-inline" id="wiki-topic-wrap" hidden>
+            <span>选择主题</span>
+            <select id="wiki-topic-select"></select>
+          </label>
+        </div>
+        <article id="wiki-markdown" class="markdown-body wiki-sheet"></article>
+      </section>
+
+      <!-- View 3: Save / Append Note -->
+      <section id="view-note" class="view-section" hidden>
+        <h1 class="view-title">沉淀个人经验笔记</h1>
+        <form id="note-form" class="note-form">
+          <div class="form-row">
+            <span class="field-label">写入方式</span>
+            <div class="segmented" role="radiogroup" aria-label="笔记写入方式">
+              <label class="seg-option">
+                <input type="radio" name="note-mode" value="overwrite" checked>
+                <span>新建或覆盖整篇</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="note-mode" value="append">
+                <span>追加到同名笔记末尾</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <label class="field">
+              <span class="field-label">笔记标题（同名可自动定位追加）</span>
+              <input type="text" id="note-title" list="existing-notes-list" required placeholder="例如：K8s OOM 排查记录">
+              <datalist id="existing-notes-list"></datalist>
+            </label>
+            <label class="field">
+              <span class="field-label">所属主题</span>
+              <input type="text" id="note-topic" value="经验沉淀" placeholder="例如：运维、架构、数据库">
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">标签（英文或中文逗号分隔）</span>
+            <input type="text" id="note-tags" placeholder="例如：k8s, oom, cgroup">
+          </label>
+
+          <label class="field">
+            <span class="field-label">正文（支持 Markdown）</span>
+            <textarea id="note-content" rows="12" required placeholder="## 问题现象&#10;...&#10;&#10;## 根因与解法&#10;..."></textarea>
+          </label>
+
+          <div class="form-actions">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="note-use-llm" checked>
+              <span>保存时使用 DeepSeek 自动补全摘要与检索同义词（离线自动降级）</span>
+            </label>
+            <button type="submit" class="btn-primary">保存并更新索引</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- View 4: Ingest & Maintenance -->
+      <section id="view-ops" class="view-section" hidden>
+        <h1 class="view-title">入库与系统维护</h1>
+
+        <section class="ops-block">
+          <h2>上传文件直接入库</h2>
+          <p class="hint-text">文件将安全存入知识库 <code>raw/</code> 目录并自动完成解析与建索引（支持 PDF、Word、PPT、Excel、Markdown 与常见代码/文本文件）。</p>
+          <div id="upload-dropzone" class="dropzone" tabindex="0">
+            <p>把文件拖拽到这里，或点击下方按钮选择文件</p>
+            <input type="file" id="upload-input" multiple>
+          </div>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="upload-use-llm" checked>
+            <span>入库时启用 DeepSeek 视觉解析与语义增强（内网未配置模型时自动纯本地解析）</span>
+          </label>
+        </section>
+
+        <section class="ops-block">
+          <h2>索引扫描与维护</h2>
+          <div class="ops-grid">
+            <div class="ops-item">
+              <h3>增量扫描 raw/ 目录</h3>
+              <p class="hint-text">按 SHA-256 哈希跳过未修改的文件，仅解析新增或改动文档。</p>
+              <button type="button" id="btn-ingest-raw" class="btn-secondary">立即扫描入库</button>
+            </div>
+            <div class="ops-item">
+              <h3>清理失效记录与孤儿附图</h3>
+              <p class="hint-text">当你在磁盘手动删除了 raw/ 或 docs/ 文件后，清理残留索引与截图。</p>
+              <button type="button" id="btn-prune" class="btn-secondary">执行清理</button>
+            </div>
+            <div class="ops-item">
+              <h3>从 Markdown 全量重建索引</h3>
+              <p class="hint-text">删除并重新生成 SQLite 检索表与 Wiki（用于验证索引 100% 可再生）。</p>
+              <button type="button" id="btn-rebuild" class="btn-secondary">重建索引</button>
+            </div>
+            <div class="ops-item">
+              <h3>运行健康自检 (Doctor)</h3>
+              <p class="hint-text">检查 Python 依赖、SQLite 完整性及内网模型配置状态。</p>
+              <button type="button" id="btn-doctor" class="btn-secondary">运行自检</button>
+            </div>
+          </div>
+          <pre id="ops-output" class="ops-output" hidden></pre>
+        </section>
+
+        <section class="ops-block">
+          <h2>添加内网专有名词到分词词典</h2>
+          <p class="hint-text">写入 <code>.kb/custom_dict.txt</code> 并立即热重载，防止专业术语或项目代号被拆碎。</p>
+          <form id="terms-form" class="inline-form">
+            <input type="text" id="terms-input" placeholder="多个词用逗号分隔，例如：微通道热解耦, DeepSeekV4" required>
+            <button type="submit" class="btn-secondary">添加到词典</button>
+          </form>
+        </section>
+
+        <section class="ops-block" id="failures-block" hidden>
+          <h2>最近解析失败记录</h2>
+          <ul id="failures-list" class="failures-list"></ul>
+          <button type="button" id="btn-clear-failures" class="btn-secondary">清空失败记录</button>
+        </section>
+
+        <section class="ops-block">
+          <h2>界面外观</h2>
+          <p class="hint-text" id="theme-system-hint">默认跟随操作系统深浅色切换，也可在此手动锁定。</p>
+          <div class="segmented" role="radiogroup" aria-label="外观主题">
+            <label class="seg-option">
+              <input type="radio" name="color-scheme-choice" value="system" checked>
+              <span id="theme-system-label">跟随系统</span>
+            </label>
+            <label class="seg-option">
+              <input type="radio" name="color-scheme-choice" value="light">
+              <span>浅色</span>
+            </label>
+            <label class="seg-option">
+              <input type="radio" name="color-scheme-choice" value="dark">
+              <span>深色</span>
+            </label>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native modal confirmation dialog (no role="dialog" or aria-modal) -->
+  <dialog id="delete-dialog" closedby="any" aria-labelledby="delete-dialog-title">
+    <h1 id="delete-dialog-title">确认删除该条目？</h1>
+    <p id="delete-dialog-desc"></p>
+    <label class="checkbox-inline dialog-check">
+      <input type="checkbox" id="delete-files-checkbox">
+      <span>同时删除磁盘上的规范 Markdown 与关联截图（保留 raw/ 原文件）</span>
+    </label>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn-danger">确认删除</button>
+    </form>
+  </dialog>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
