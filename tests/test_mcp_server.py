@@ -232,3 +232,66 @@ def test_mcp_tool_annotations_and_boundary_behaviors(fake_llm_config: KBConfig) 
     assert missing_sec["found"] is True
     assert missing_sec["section_found"] is False
     assert "hint" in missing_sec
+
+
+def test_mcp_v22_read_asset_update_doc_resources_and_prompts(
+    fake_llm_config: KBConfig,
+    tmp_path: Path,
+) -> None:
+    from conftest import write_scanned_image_pdf
+
+    fake_llm = FakeLLMClient(fake_llm_config)
+    service = KnowledgeBaseService(fake_llm_config, llm=fake_llm)
+    service.init_workspace()
+
+    pdf_path = write_scanned_image_pdf(fake_llm_config.raw_dir / "diagram.pdf")
+    ingest_res = service.ingest_path(pdf_path, use_llm=False)
+    doc_id = ingest_res["ingested_doc_ids"][0]
+    read_doc = service.read_doc(doc_id)
+    asset_rel = read_doc["assets"][0]
+
+    mcp = create_mcp_server(config=fake_llm_config, service=service)
+
+    # 1) kb_read_asset returns multimodal image content and blocks traversal
+    img_blocks = asyncio.run(mcp.call_tool("kb_read_asset", {"asset_path": asset_rel}))
+    blocks = img_blocks[0] if isinstance(img_blocks, tuple) else img_blocks
+    assert blocks[0].type == "image"
+    assert len(blocks[0].data) > 20
+
+    import pytest
+    with pytest.raises(Exception):
+        asyncio.run(mcp.call_tool("kb_read_asset", {"asset_path": "../../kb_config.yaml"}))
+
+    # 2) kb_update_doc updates topic, tags, and summary and syncs Wiki
+    upd = json.loads(
+        _unwrap_text(
+            asyncio.run(
+                mcp.call_tool(
+                    "kb_update_doc",
+                    {
+                        "doc_id": doc_id,
+                        "topic": "系统架构",
+                        "tags": ["diagram", "topology"],
+                        "summary": "更新后的系统架构图摘要。",
+                    },
+                )
+            )
+        )
+    )
+    assert upd["updated"] is True
+    assert upd["topic"] == "系统架构"
+    assert "系统架构" in upd["md_path"]
+
+    # 3) Read-only kb:// resources
+    res_uris = {str(r.uri) for r in asyncio.run(mcp.list_resources())}
+    assert {"kb://wiki/index", "kb://wiki/tags"}.issubset(res_uris)
+    idx_content = asyncio.run(mcp.read_resource("kb://wiki/index"))
+    assert "系统架构" in str(list(idx_content)[0].content)
+    doc_res = asyncio.run(mcp.read_resource(f"kb://doc/{doc_id}"))
+    assert "扫描页/纯图页" in str(list(doc_res)[0].content)
+
+    # 4) Prompts
+    prompt_names = {p.name for p in asyncio.run(mcp.list_prompts())}
+    assert {"kb_research_topic", "kb_capture_troubleshooting_note"}.issubset(prompt_names)
+    prompt_msg = asyncio.run(mcp.get_prompt("kb_research_topic", {"question": "架构图规范"}))
+    assert "kb_read_asset" in str(prompt_msg.messages[0].content)

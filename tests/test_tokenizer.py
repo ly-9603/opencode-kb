@@ -79,6 +79,28 @@ def test_stopword_filtering_and_and_query_and_trigram_boundaries() -> None:
     assert " OR " in fts_esc
 
 
+def test_tokenizer_cpp_csharp_dotnet_and_zero_bleed_cjk_query() -> None:
+    tok = HybridTokenizer()
+    tokens = tok.tokenize("精通 C++、C# 与 .NET 服务端性能调优")
+    assert "c++" in tokens
+    assert "c#" in tokens
+    assert ".net" in tokens
+    assert "net" in tokens
+
+    and_q = tok.build_fts5_and_query("C++ .NET 内存")
+    assert '"c++"' in and_q
+    assert '".net"' in and_q
+
+    # Verify CJK query filler stripping avoids stopword-boundary bigrams even without jieba
+    tok._jieba = None
+    fts_or = tok.build_fts5_match_query("请问容器内存溢出怎么办")
+    assert '"问容"' not in fts_or
+    assert '"出怎"' not in fts_or
+    assert '"么办"' not in fts_or
+    assert '"内存"' in fts_or
+    assert '"溢出"' in fts_or
+
+
 def test_fullwidth_ascii_and_chinese_punctuation_normalization() -> None:
     tok = HybridTokenizer()
     tokens = tok.tokenize("“Ｋ８ｓ”与【ＥＲＲ＿９０４２】‘Ｔｉｍｅｏｕｔ’、ＡＢＣ《文档》")

@@ -113,3 +113,30 @@ def test_web_ui_served_html_and_headers(tmp_path: Path) -> None:
     csp = resp.headers["content-security-policy"]
     assert "script-src 'self'" in csp
     assert "style-src 'self'" in csp
+
+
+def test_v22_workbench_aria_dialogs_ops_cards_and_no_legacy_bloat() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+
+    # Accessible WAI-ARIA tablist & tabs
+    assert 'role="tablist"' in html
+    assert 'role="tab"' in html
+    assert 'aria-controls="panel-content"' in html
+    assert 'focusGroup' in js
+
+    # New native dialogs without redundant ARIA modal attributes
+    for dialog_id in ("delete-dialog", "edit-meta-dialog", "rebuild-dialog", "lightbox-dialog"):
+        assert f'id="{dialog_id}"' in html
+    for dialog_tag in re.findall(r"<dialog\b[^>]*>", html, re.IGNORECASE):
+        assert 'role="dialog"' not in dialog_tag
+        assert 'aria-modal=' not in dialog_tag
+
+    # Workbench affordances & CSS counterparts
+    for marker in ("btn-lint", "btn-enrich", "open-edit-meta-btn", "ops-cards", "ops-raw-details"):
+        assert marker in html
+    for js_marker in ("search-mark", "code-block", "table-wrap", "openLightbox", "renderOpsCards"):
+        assert js_marker in js
+    for css_marker in (".code-block", ".table-wrap", "mark.search-mark", ".ops-cards", "#lightbox-dialog[open]"):
+        assert css_marker in css

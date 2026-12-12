@@ -596,3 +596,144 @@ def test_make_snippet_centers_on_fullwidth_document_terms(temp_kb_config: KBConf
     halfwidth_doc = f"{long_prefix} exact hit K8s ERR_9042 here. {long_suffix}"
     snippet = searcher._make_snippet(halfwidth_doc, "Ｋ８ｓ　ＥＲＲ＿９０４２", None)
     assert "K8s ERR_9042" in snippet
+
+
+def test_v22_two_phase_vectors_rerank_filter_weak_expand_and_embedded_fence_json(
+    embedding_kb_config: KBConfig,
+) -> None:
+    storage = KBStorage(embedding_kb_config.db_path)
+    tok = HybridTokenizer()
+    fake_llm = FakeLLMClient(embedding_kb_config, expand_terms=["OutOfMemory"])
+
+    # 1) Batch transaction + multiple "正文" chunks + FTS5 rowid delete
+    with storage.batch_transaction():
+        docs = [
+            ("v22-d1", "容器排障手册", "运维", ["oom"], "汇总容器内存告警。", "正文长块一：包含 OOM 排查。"),
+            ("v22-d2", "向量主题 A", "架构", ["vec"], "语义向量测试。", "语义与向量通道测试一。"),
+            ("v22-d3", "网关日志", "网络", ["net"], "网关连接超时。", "普通网关文本记录。"),
+            ("v22-d4", "配置中心", "架构", ["cfg"], "配置热更新。", "配置热更新机制说明。"),
+        ]
+        for did, title, topic, tags, summary, body in docs:
+            cids = storage.upsert_document(
+                {
+                    "doc_id": did,
+                    "source_path": f"raw/{did}.md",
+                    "md_path": f"docs/{topic}/{did}.md",
+                    "source_type": "markdown",
+                    "content_hash": f"h-{did}",
+                    "title": title,
+                    "topic": topic,
+                    "tags": tags,
+                    "summary": summary,
+                    "synonyms": "",
+                    "hypothetical_questions": "",
+                    "word_count": len(body) * 2,
+                    "page_count": 1,
+                    "assets": [],
+                    "is_note": did == "v22-d1",
+                },
+                [
+                    {
+                        "chunk_index": 0,
+                        "section_path": "正文",
+                        "page_num": 1,
+                        "content": body,
+                        "section_tok": "正文",
+                        "content_tok": tok.tokenize_for_index(f"{title} {body}"),
+                    },
+                    {
+                        "chunk_index": 1,
+                        "section_path": "正文",
+                        "page_num": 1,
+                        "content": f"{body} 补充细节内容。 OOM 关键信息。",
+                        "section_tok": "正文",
+                        "content_tok": tok.tokenize_for_index(f"{title} {body} OOM 关键信息"),
+                    },
+                ],
+                {
+                    "title_tok": tok.tokenize_for_index(title),
+                    "tags_tok": tok.tokenize_for_index(" ".join(tags)),
+                    "summary_tok": tok.tokenize_for_index(summary),
+                    "synonyms_tok": "",
+                    "questions_tok": "",
+                },
+            )
+            vecs = fake_llm.embed_texts([body, f"{body} 补充细节"])
+            storage.upsert_chunk_vectors(did, embedding_kb_config.embedding.model, list(zip(cids, vecs)))
+
+    # Delete one doc and confirm FTS5 virtual tables retain 0 orphan rows for it
+    assert storage.delete_document("v22-d4") is True
+    with sqlite3.connect(str(embedding_kb_config.db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM docs_fts WHERE doc_id = 'v22-d4'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM chunks_fts WHERE doc_id = 'v22-d4'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM chunks_trigram WHERE doc_id = 'v22-d4'").fetchone()[0] == 0
+
+    # 2) Two-phase vector search with and without topic/tag filter
+    q_vec = fake_llm.embed_texts(["语义 向量"])[0]
+    all_vecs = storage.search_vectors(q_vec, model=embedding_kb_config.embedding.model, limit=10)
+    assert all_vecs[0]["doc_id"] == "v22-d2"
+    filtered_vecs = storage.search_vectors(
+        q_vec,
+        model=embedding_kb_config.embedding.model,
+        topic="运维",
+        only_notes=True,
+        limit=10,
+    )
+    assert all(r["doc_id"] == "v22-d1" for r in filtered_vecs)
+
+    # 3) top_k > rerank_candidates is NOT truncated, and "正文" allows up to max_chunks_per_doc=2
+    embedding_kb_config.search.rerank_candidates = 1
+    searcher = HybridSearcher(storage, tok, embedding_kb_config, llm=None)
+    multi_hits = searcher.search("OOM", top_k=4, rerank=False)
+    assert len(multi_hits) >= 2
+    assert sum(1 for h in multi_hits if h["doc_id"] == "v22-d1") == 2
+
+    # 4) _extract_json handles code fence inside string value, _coerce_str_list, ping timeout, rerank noise filtering
+    parsed_emb = LLMClient._extract_json('{"summary": "示例 ```python\\nx=1\\n``` 完成", "tags": ["k8s"]}')
+    assert parsed_emb["tags"] == ["k8s"]
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _CheckingOpenAI:
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=self.reply))]
+            )
+
+    ping_client = LLMClient(embedding_kb_config, openai_client=_CheckingOpenAI("<think>ok</think>OK"))
+    ok, msg = ping_client.ping()
+    assert ok is True
+    assert msg == "OK"
+    assert float(captured_calls[0]["timeout"]) <= 10.0
+
+    # String tags from LLM should split by comma rather than character-by-character
+    str_tags_client = LLMClient(
+        embedding_kb_config,
+        openai_client=_CheckingOpenAI(
+            '{"title": "T", "topic": "运维", "tags": "k8s, oom", "summary": "S", "synonyms": "别名A,别名B", "hypothetical_questions": "问题1"}'
+        ),
+    )
+    enriched = str_tags_client.enrich_document("T", "body")
+    assert enriched.tags == ["k8s", "oom"]
+    assert enriched.synonyms == ["别名A", "别名B"]
+
+    # Rerank filters out irrelevant noise candidates instead of backfilling them
+    filter_client = LLMClient(
+        embedding_kb_config,
+        openai_client=_CheckingOpenAI('{"ranked_ids": [2]}'),
+    )
+    filtered = filter_client.rerank_candidates(
+        "查询",
+        [
+            {"doc_id": "noise", "title": "噪声", "topic": "A", "tags": [], "section_path": "S", "summary": "", "snippet": ""},
+            {"doc_id": "target", "title": "目标", "topic": "B", "tags": [], "section_path": "S", "summary": "", "snippet": ""},
+        ],
+        top_k=5,
+    )
+    assert [r["doc_id"] for r in filtered] == ["target"]
+    assert filtered[0]["reranked"] is True

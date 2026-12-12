@@ -278,3 +278,98 @@ def test_chunk_markdown_oversized_paragraph_line_overlap() -> None:
     assert len(mixed_chunks) >= 2
     for ch in mixed_chunks[1:]:
         assert not ch.content.startswith("| :---")
+
+
+def test_v22_html_csv_tsv_xlsx_pptx_placeholder_and_pdf_heading_shift(
+    temp_kb_config: KBConfig,
+    tmp_path: Path,
+) -> None:
+    import io
+    import openpyxl
+    from conftest import write_sample_png_bytes
+    from pptx import Presentation
+    from pptx.util import Inches
+    from opencode_kb.pipeline import KnowledgeBaseService
+
+    # 1) HTML extraction strips script/style and preserves title, headings, tables, code
+    html_path = tmp_path / "manual.html"
+    html_path.write_text(
+        "<html><head><title>网关配置指南</title><style>.x{color:red}</style>"
+        "<script>alert(1)</script></head><body><h1>入口配置</h1>"
+        "<p>设置超时时间。</p><pre>timeout = 30</pre>"
+        "<table><tr><th>参数</th><th>默认值</th></tr><tr><td>port</td><td>8182</td></tr></table>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    parsed_html = parse_file(html_path, "doc-html", temp_kb_config.assets_dir, temp_kb_config)
+    assert parsed_html.title == "网关配置指南"
+    assert "alert(1)" not in parsed_html.markdown
+    assert "# 入口配置" in parsed_html.markdown
+    assert "| port | 8182 |" in parsed_html.markdown
+
+    # 2) CSV & TSV extraction
+    csv_path = tmp_path / "errors.csv"
+    csv_path.write_text("code,desc\nERR_9042,网关超时\n", encoding="utf-8")
+    tsv_path = tmp_path / "nodes.tsv"
+    tsv_path.write_text("node\tstatus\nnode-1\tReady\n", encoding="utf-8")
+    assert "| ERR_9042 | 网关超时 |" in parse_file(csv_path, "d-csv", temp_kb_config.assets_dir, temp_kb_config).markdown
+    assert "| node-1 | Ready |" in parse_file(tsv_path, "d-tsv", temp_kb_config.assets_dir, temp_kb_config).markdown
+
+    # 3) Dynamic 5-backtick code fence when raw code already contains ````
+    code_path = tmp_path / "nested.md"
+    code_path.write_text("placeholder", encoding="utf-8")
+    fences_py = tmp_path / "fences.py"
+    fences_py.write_text('doc = """\n````\ninner\n````\n"""', encoding="utf-8")
+    parsed_py = parse_file(fences_py, "d-py", temp_kb_config.assets_dir, temp_kb_config)
+    assert "`````python\n" in parsed_py.markdown
+    assert parsed_py.markdown.endswith("\n`````")
+
+    # 4) XLSX skips leading empty rows cleanly without wasting row budget
+    xlsx_path = tmp_path / "sparse.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for _ in range(10):
+        ws.append([None, None])
+    ws.append(["Key", "Val"])
+    ws.append(["alpha", "100"])
+    wb.save(str(xlsx_path))
+    parsed_xlsx = parse_file(xlsx_path, "d-xlsx", temp_kb_config.assets_dir, temp_kb_config)
+    assert "| alpha | 100 |" in parsed_xlsx.markdown
+
+    # 5) PPTX Picture Placeholder extraction (Picture with Caption layout idx=8 when available)
+    pptx_ph = tmp_path / "placeholder.pptx"
+    prs = Presentation()
+    pic_layout = next(
+        (lay for lay in prs.slide_layouts if any(getattr(ph.placeholder_format, "type", None) == 18 for ph in lay.placeholders)),
+        None,
+    )
+    if pic_layout is not None:
+        slide = prs.slides.add_slide(pic_layout)
+        for ph in slide.placeholders:
+            if getattr(ph.placeholder_format, "type", None) == 18:
+                ph.insert_picture(io.BytesIO(write_sample_png_bytes((20, 40, 60))))
+                break
+    else:
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        slide.shapes.add_picture(io.BytesIO(write_sample_png_bytes((20, 40, 60))), Inches(1), Inches(1))
+    prs.save(str(pptx_ph))
+    parsed_ph = parse_file(pptx_ph, "doc-ph-pptx", temp_kb_config.assets_dir, temp_kb_config)
+    assert len(parsed_ph.assets) == 1
+
+    # 6) PDF vision markdown headings demoted so section extraction for "第 1 页" stays intact
+    class _HeadingVisionLLM(FakeLLMClient):
+        def vision_page_to_markdown(self, image_bytes: bytes, context_hint: str = "") -> str:
+            return "# 视觉识别顶级标题\n\n第1页真实架构细节内容"
+
+    temp_kb_config.llm.disabled = False
+    temp_kb_config.llm.base_url = "http://mock.local/v1"
+    temp_kb_config.llm.api_key = "mock-key"
+    pdf_path = write_scanned_image_pdf(temp_kb_config.raw_dir / "vision_hdr.pdf")
+    svc = KnowledgeBaseService(temp_kb_config, llm=_HeadingVisionLLM(temp_kb_config))
+    svc.init_workspace()
+    res = svc.ingest_path(pdf_path, use_llm=True)
+    doc_id = res["ingested_doc_ids"][0]
+    page_read = svc.read_doc(doc_id, section="第 1 页")
+    assert page_read["section_found"] is True
+    assert "第1页真实架构细节内容" in page_read["content"]
+    assert "#### 视觉识别顶级标题" in page_read["content"]

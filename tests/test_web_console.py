@@ -411,3 +411,57 @@ def test_web_console_non_blocking_threadpool_routes(fake_llm_config: KBConfig) -
     asyncio.run(exercise_concurrency())
     assert observed_threads["search"] != main_thread_id
     assert observed_threads["ingest"] != main_thread_id
+
+
+def test_web_console_v22_security_guards_and_new_endpoints(
+    fake_llm_config: KBConfig,
+    tmp_path: Path,
+) -> None:
+    fake_llm = FakeLLMClient(fake_llm_config)
+    service = KnowledgeBaseService(fake_llm_config, llm=fake_llm)
+    service.init_workspace()
+    client = TestClient(create_web_app(fake_llm_config, service=service))
+
+    # 1) Host header DNS-rebinding protection & cross-site CSRF rejection
+    bad_host = client.get("/api/status", headers={"Host": "evil.example:8182"})
+    assert bad_host.status_code == 403
+
+    bad_origin = client.post("/api/prune", headers={"Origin": "https://evil.example"})
+    assert bad_origin.status_code == 403
+
+    bad_fetch_site = client.post("/api/prune", headers={"Sec-Fetch-Site": "cross-site"})
+    assert bad_fetch_site.status_code == 403
+
+    # 2) POST /api/ingest outside kb_root is blocked unless in web.allowed_ingest_roots
+    external_dir = tmp_path / "external_docs"
+    external_dir.mkdir(parents=True)
+    ext_file = external_dir / "ext_secret.txt"
+    ext_file.write_text("外部目录测试内容。", encoding="utf-8")
+
+    blocked_ingest = client.post("/api/ingest", json={"path": str(ext_file), "use_llm": False})
+    assert blocked_ingest.status_code == 403
+
+    fake_llm_config.web.allowed_ingest_roots.append(str(external_dir))
+    allowed_client = TestClient(create_web_app(fake_llm_config, service=service))
+    ok_ingest = allowed_client.post("/api/ingest", json={"path": str(ext_file), "use_llm": False})
+    assert ok_ingest.status_code == 200
+    doc_id = ok_ingest.json()["ingested_doc_ids"][0]
+
+    # 3) PATCH /api/doc/{doc_id}, POST /api/lint, POST /api/enrich
+    patch_resp = allowed_client.patch(
+        f"/api/doc/{doc_id}",
+        json={"topic": "外部导入", "tags": "ext, v22", "summary": "更新摘要"},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["topic"] == "外部导入"
+    assert patch_resp.json()["tags"] == ["ext", "v22"]
+
+    assert allowed_client.patch("/api/doc/nonexistent-id", json={"topic": "x"}).status_code == 404
+
+    lint_resp = allowed_client.post("/api/lint", json={"with_llm": False})
+    assert lint_resp.status_code == 200
+    assert lint_resp.json()["ok"] is True
+
+    enrich_resp = allowed_client.post("/api/enrich", json={"only_fallback": True})
+    assert enrich_resp.status_code == 200
+    assert enrich_resp.json()["llm_available"] is True

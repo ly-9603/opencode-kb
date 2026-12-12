@@ -36,4 +36,24 @@ jobs:
         run: python -m pytest tests -v
 
       - name: Verify MCP stdio stdout hygiene
-        run: python -c "import asyncio, contextlib, io, tempfile; from pathlib import Path; from opencode_kb.config import KBConfig; from opencode_kb.server import create_mcp_server; buf = io.StringIO(); ctx = contextlib.redirect_stdout(buf); ctx.__enter__(); d = tempfile.TemporaryDirectory(); mcp = create_mcp_server(KBConfig(kb_root=Path(d.name)/'kb')); names = sorted(t.name for t in asyncio.run(mcp.list_tools())); d.cleanup(); ctx.__exit__(None, None, None); assert buf.getvalue() == '', repr(buf.getvalue()); assert len(names) == 8; print('MCP hygiene OK:', names)"
+        run: python -c "import asyncio, contextlib, io, tempfile; from pathlib import Path; from opencode_kb.config import KBConfig; from opencode_kb.server import create_mcp_server; buf = io.StringIO(); ctx = contextlib.redirect_stdout(buf); ctx.__enter__(); d = tempfile.TemporaryDirectory(); mcp = create_mcp_server(KBConfig(kb_root=Path(d.name)/'kb')); names = sorted(t.name for t in asyncio.run(mcp.list_tools())); d.cleanup(); ctx.__exit__(None, None, None); assert buf.getvalue() == '', repr(buf.getvalue()); assert len(names) == 10; print('MCP hygiene OK:', names)"
+
+  test-jieba:
+    name: ubuntu-latest / Python 3.13 (jieba extra)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package with jieba extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[cn,dev]"
+
+      - name: Run full offline test suite with jieba
+        run: python -m pytest tests -v

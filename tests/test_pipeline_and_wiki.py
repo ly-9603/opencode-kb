@@ -304,3 +304,76 @@ def test_rebuild_index_tolerates_corrupt_file_and_concurrent_writes(
     assert rebuild_res["failed"] == 1
     assert len(rebuild_res["errors"]) == 1
     assert "corrupt.md" in rebuild_res["errors"][0]["md_path"]
+
+
+def test_v22_config_root_byte_slug_ingest_guard_rebuild_writeback_lint_and_enrich(
+    tmp_path: Path,
+) -> None:
+    from opencode_kb.config import atomic_write_bytes, safe_slug
+
+    # 1) load_config(config_path=...) resolves kb_root relative to config parent
+    cfg_dir = tmp_path / "custom-workspace"
+    cfg_dir.mkdir(parents=True)
+    cfg_path = cfg_dir / "kb_config.yaml"
+    cfg_path.write_text("llm:\n  model: DeepSeek-V4.1-Flash-1017\n", encoding="utf-8")
+    loaded = load_config(config_path=cfg_path)
+    assert loaded.kb_root == cfg_dir.resolve()
+
+    # 2) UTF-8 byte-safe slug stays <= 160 bytes even for 80 CJK characters
+    long_cjk = "测试超长中文文件名称" * 12
+    slug = safe_slug(long_cjk, max_len=80, max_bytes=160)
+    assert len(slug.encode("utf-8")) <= 160
+    target_bin = cfg_dir / f"{slug}.bin"
+    atomic_write_bytes(target_bin, b"ok")
+    assert target_bin.read_bytes() == b"ok"
+
+    # 3) ingest_path(kb_root) skips kb_config.yaml, docs/, and notes/
+    loaded.llm.base_url = "http://mock.local/v1"
+    loaded.llm.api_key = "mock-key"
+    service = KnowledgeBaseService(loaded, llm=FakeLLMClient(loaded))
+    service.init_workspace()
+    (loaded.raw_dir / "service_guide.txt").write_text("内网 OOM 排查。", encoding="utf-8")
+
+    root_ingest = service.ingest_path(loaded.kb_root, use_llm=False)
+    assert root_ingest["scanned"] == 1
+    assert root_ingest["ingested"] == 1
+    assert service.storage.get_doc_by_source_path("kb_config.yaml") is None
+
+    # 4) Distinct note titles sharing a sanitized slug never collide
+    n1 = service.save_note(title="A/B 测试", content="内容 A/B", topic="实验", tags=["ab"], use_llm=False)
+    n2 = service.save_note(title="A:B 测试", content="内容 A:B", topic="实验", tags=["colon"], use_llm=False)
+    assert n1["doc_id"] != n2["doc_id"]
+    assert service.storage.get_stats()["total_notes"] == 2
+
+    # Appending to colliding title locates the exact note without touching the other
+    n2_app = service.save_note(title="A:B 测试", content="追加 A:B", mode="append", use_llm=False)
+    assert n2_app["doc_id"] == n2["doc_id"]
+    assert n2_app["topic"] == "实验"
+
+    # 5) upload_and_ingest preserves distinct content colliding under the same sanitized filename
+    up1 = service.upload_and_ingest("A/B.txt", b"payload one", use_llm=False)
+    up2 = service.upload_and_ingest("A:B.txt", b"payload two", use_llm=False)
+    assert up1["saved_raw_path"] != up2["saved_raw_path"]
+
+    # 6) enrich_docs fills offline entries, update_doc_metadata moves topic cleanly, rebuild(use_llm=True) persists frontmatter
+    enrich_res = service.enrich_docs(only_fallback=True)
+    assert enrich_res["llm_available"] is True
+    assert enrich_res["enriched"] >= 1
+
+    # Offline rebuild after enrich/rebuild(use_llm=True) retains persisted synonyms & merged manual tags
+    reb_llm = service.rebuild_index(use_llm=True)
+    assert reb_llm["failed"] == 0
+    reb_offline = service.rebuild_index(use_llm=False)
+    assert reb_offline["failed"] == 0
+    reloaded_n1 = service.storage.get_doc(n1["doc_id"])
+    assert reloaded_n1 is not None
+    assert "ab" in reloaded_n1["tags"]
+    assert bool(reloaded_n1["synonyms"].strip())
+
+    upd_res = service.update_doc_metadata(n1["doc_id"], topic="实验归档", tags=["ab", "archived"])
+    assert upd_res["updated"] is True
+    assert "实验归档" in upd_res["md_path"]
+
+    lint_res = service.lint_kb(with_llm=False)
+    assert lint_res["ok"] is True
+    assert lint_res["summary"]["errors"] == 0
