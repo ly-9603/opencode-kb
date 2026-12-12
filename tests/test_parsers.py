@@ -14,7 +14,7 @@ from conftest import (
     write_text_pdf,
 )
 
-from opencode_kb.chunker import chunk_markdown
+from opencode_kb.chunker import _safe_line_overlap, chunk_markdown
 from opencode_kb.config import KBConfig
 from opencode_kb.parsers import parse_file, read_text_smart
 
@@ -249,7 +249,7 @@ def test_chunk_markdown_oversized_paragraph_line_overlap() -> None:
     for ch in chunks:
         assert len(ch.content) <= 160
 
-    # Code fence / table divider lines must NOT be carried as overlap across chunks
+    # Oversized fenced code blocks preserve balanced opening/closing fences and language tag
     fence_lines = [
         "```python",
         *[f"val_{i} = 'payload_data_item_{i:02d}_value'" for i in range(12)],
@@ -257,7 +257,14 @@ def test_chunk_markdown_oversized_paragraph_line_overlap() -> None:
     ]
     fence_chunks = chunk_markdown("\n".join(fence_lines), max_chars=180, overlap_chars=60)
     assert len(fence_chunks) >= 2
-    assert "```" not in fence_chunks[1].content.splitlines()[0]
+    combined_fence_text = "\n".join(ch.content for ch in fence_chunks)
+    for ch in fence_chunks:
+        assert len(ch.content) <= 180
+        assert ch.content.startswith("```python\n")
+        assert ch.content.endswith("\n```")
+    for i in range(12):
+        assert f"val_{i} = 'payload_data_item_{i:02d}_value'" in combined_fence_text
+    assert _safe_line_overlap("foo\n```python", 60) == ""
 
     # Table separator line inside an oversized block must not leak into overlap
     mixed_lines = [

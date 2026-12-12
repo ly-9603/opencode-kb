@@ -8,8 +8,14 @@ from pathlib import Path
 
 from opencode_kb.config import atomic_write_text
 
-_TOKEN_SPAN_RE = re.compile(r"[A-Za-z0-9_.\-/]+|[\u4e00-\u9fff]+")
-_ASCII_SPAN_RE = re.compile(r"[A-Za-z0-9_.\-]+")
+_TOKEN_SPAN_RE = re.compile(
+    r"\.NET(?![A-Za-z0-9])|[A-Za-z]\+\+|[A-Za-z]#(?![A-Za-z0-9])|[A-Za-z0-9_.\-/]+|[\u4e00-\u9fff]+",
+    re.IGNORECASE,
+)
+_ASCII_SPAN_RE = re.compile(
+    r"\.NET(?![A-Za-z0-9])|[A-Za-z]\+\+|[A-Za-z]#(?![A-Za-z0-9])|[A-Za-z0-9_.\-]+",
+    re.IGNORECASE,
+)
 _CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DELIM_SPLIT_RE = re.compile(r"[._\-/]+")
@@ -210,6 +216,13 @@ class HybridTokenizer:
 
     def _tokenize_ascii(self, span: str) -> list[str]:
         tokens: list[str] = []
+        low = span.lower()
+        if low in {".net", "c++", "c#", "f#"}:
+            tokens.append(low)
+            if low == ".net":
+                tokens.append("net")
+            return tokens
+
         raw_lower = span.strip("._-/").lower()
         if not raw_lower:
             return tokens
@@ -228,7 +241,7 @@ class HybridTokenizer:
                         tokens.append(cp_lower)
         return tokens
 
-    def _tokenize_cjk(self, run: str) -> list[str]:
+    def _tokenize_cjk(self, run: str, *, query_mode: bool = False) -> list[str]:
         if self._jieba is not None:
             tokens: list[str] = []
             for word in self._jieba.cut_for_search(run):
@@ -237,41 +250,50 @@ class HybridTokenizer:
                     tokens.append(w)
             return tokens
 
-        tokens = []
-        # 1) Match custom intranet terms (longest match at each position)
-        if self._custom_terms:
-            idx = 0
-            n = len(run)
-            while idx < n:
-                matched = None
-                end_limit = min(n, idx + self._max_custom_len)
-                for end in range(end_limit, idx + 1, -1):
-                    cand = run[idx:end]
-                    if cand in self._custom_terms:
-                        matched = cand
-                        break
-                if matched:
-                    tokens.append(matched)
-                    idx += len(matched)
-                else:
-                    idx += 1
+        if query_mode:
+            # Split filler words first so stopword characters never bleed into boundary bigrams.
+            segments = [seg.strip() for seg in _CJK_FILLER_SPLIT_RE.split(run) if seg.strip()]
+            if not segments:
+                segments = [run]
+        else:
+            segments = [run]
 
-        # 2) Overlapping 2-grams (+ whole short run <= 4 chars) for robust recall without jieba
-        run_len = len(run)
-        if run_len == 1:
-            tokens.append(run)
-            return tokens
+        tokens: list[str] = []
+        for seg in segments:
+            # 1) Match custom intranet terms (longest match at each position)
+            if self._custom_terms:
+                idx = 0
+                n = len(seg)
+                while idx < n:
+                    matched = None
+                    end_limit = min(n, idx + self._max_custom_len)
+                    for end in range(end_limit, idx + 1, -1):
+                        cand = seg[idx:end]
+                        if cand in self._custom_terms:
+                            matched = cand
+                            break
+                    if matched:
+                        tokens.append(matched)
+                        idx += len(matched)
+                    else:
+                        idx += 1
 
-        if run_len <= 4 and run not in tokens:
-            tokens.append(run)
+            # 2) Overlapping 2-grams (+ whole short seg <= 4 chars) for robust recall without jieba
+            seg_len = len(seg)
+            if seg_len == 1:
+                tokens.append(seg)
+                continue
 
-        for i in range(run_len - 1):
-            bg = run[i : i + 2]
-            if bg not in tokens or i > 0:
-                tokens.append(bg)
+            if seg_len <= 4 and seg not in tokens:
+                tokens.append(seg)
+
+            for i in range(seg_len - 1):
+                bg = seg[i : i + 2]
+                if bg not in tokens or i > 0:
+                    tokens.append(bg)
         return tokens
 
-    def tokenize(self, text: str) -> list[str]:
+    def tokenize(self, text: str, *, query_mode: bool = False) -> list[str]:
         """Split mixed Chinese/English/code text into search tokens."""
         if not text:
             return []
@@ -280,7 +302,7 @@ class HybridTokenizer:
         for match in _TOKEN_SPAN_RE.finditer(normalized):
             span = match.group(0)
             if "\u4e00" <= span[0] <= "\u9fff":
-                result.extend(self._tokenize_cjk(span))
+                result.extend(self._tokenize_cjk(span, query_mode=query_mode))
             else:
                 result.extend(self._tokenize_ascii(span))
         return result
@@ -311,7 +333,7 @@ class HybridTokenizer:
         raw_tokens: list[str] = []
         seen: set[str] = set()
         for part in parts:
-            for tok in self.tokenize(part):
+            for tok in self.tokenize(part, query_mode=True):
                 if tok not in seen:
                     seen.add(tok)
                     raw_tokens.append(tok)
@@ -340,7 +362,8 @@ class HybridTokenizer:
 
         # 1) ASCII / technical tokens (prefer full span e.g. k8s, err_net_9042, or subparts)
         for match in _ASCII_SPAN_RE.finditer(normalized):
-            raw = match.group(0).strip("._-/").lower()
+            raw_span = match.group(0)
+            raw = ".net" if raw_span.lower() == ".net" else raw_span.strip("._-/").lower()
             if raw and raw not in _QUERY_STOPWORDS:
                 add_core(raw)
 

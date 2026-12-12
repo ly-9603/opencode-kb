@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -24,6 +25,25 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TOC_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 _TOC_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _NON_RETRYABLE_STATUS = frozenset({400, 401, 403, 404, 422})
+
+
+def _coerce_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；]+", value)
+        raw = [p.strip() for p in parts]
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(item).strip() for item in value]
+    else:
+        raw = [str(value).strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 class DocumentEnrichment(BaseModel):
@@ -54,6 +74,8 @@ class LLMClient:
             self.llm_config = config
             self.embedding_config = EmbeddingHookConfig()
         self._client = openai_client
+        self._client_lock = threading.Lock()
+        self._embed_client: httpx.Client | None = None
 
     def _effective_api_key(self) -> str:
         if self._kb_config is not None:
@@ -97,13 +119,15 @@ class LLMClient:
 
     def _get_client(self) -> Any:
         if self._client is None:
-            from openai import OpenAI
+            with self._client_lock:
+                if self._client is None:
+                    from openai import OpenAI
 
-            self._client = OpenAI(
-                base_url=self.llm_config.base_url.strip(),
-                api_key=self._effective_api_key(),
-                timeout=self.llm_config.timeout_seconds,
-            )
+                    self._client = OpenAI(
+                        base_url=self.llm_config.base_url.strip(),
+                        api_key=self._effective_api_key(),
+                        timeout=self.llm_config.timeout_seconds,
+                    )
         return self._client
 
     @staticmethod
@@ -149,6 +173,13 @@ class LLMClient:
         cleaned = LLMClient._strip_think_tags(raw_text)
         decoder = json.JSONDecoder()
 
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
         for fence_match in _JSON_FENCE_RE.finditer(cleaned):
             fenced = fence_match.group(1).strip()
             if not fenced:
@@ -166,13 +197,6 @@ class LLMClient:
                         return obj
                 except json.JSONDecodeError:
                     continue
-
-        try:
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, (dict, list)):
-                return parsed
-        except json.JSONDecodeError:
-            pass
 
         found_candidate = False
         for m in re.finditer(r"[\{\[]", cleaned):
@@ -224,20 +248,30 @@ class LLMClient:
         resp_code = getattr(resp, "status_code", None)
         return resp_code if isinstance(resp_code, int) else None
 
-    def _chat(self, messages: list[dict[str, Any]], max_tokens: int = 2048) -> str:
+    def _chat(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 2048,
+        *,
+        max_retries_override: int | None = None,
+        timeout_override: float | None = None,
+    ) -> str:
         client = self._get_client()
-        attempts = max(1, int(self.llm_config.max_retries))
+        attempts = max(1, int(max_retries_override if max_retries_override is not None else self.llm_config.max_retries))
         base_delay = max(0.0, float(self.llm_config.retry_backoff_seconds))
 
         last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
-                response = client.chat.completions.create(
-                    model=self.llm_config.model,
-                    messages=messages,
-                    temperature=0.1,
-                    max_tokens=max_tokens,
-                )
+                req_kwargs: dict[str, Any] = {
+                    "model": self.llm_config.model,
+                    "messages": messages,
+                    "temperature": 0.1,
+                    "max_tokens": max_tokens,
+                }
+                if timeout_override is not None:
+                    req_kwargs["timeout"] = timeout_override
+                response = client.chat.completions.create(**req_kwargs)
                 return self._extract_message_text(response)
             except Exception as exc:
                 last_exc = exc
@@ -262,8 +296,15 @@ class LLMClient:
         if not self.is_available():
             return False, "LLM disabled or base_url/api_key missing"
         try:
-            reply = self._chat([{"role": "user", "content": "Reply with OK"}], max_tokens=16)
-            return True, reply[:80]
+            short_timeout = min(float(self.llm_config.timeout_seconds), 10.0)
+            reply = self._chat(
+                [{"role": "user", "content": "Reply with OK"}],
+                max_tokens=64,
+                max_retries_override=1,
+                timeout_override=short_timeout,
+            )
+            cleaned = self._strip_think_tags(reply) or reply
+            return True, cleaned[:80]
         except Exception as exc:
             return False, str(exc)
 
@@ -381,21 +422,14 @@ class LLMClient:
             parsed = self._extract_json(raw)
             if not isinstance(parsed, dict):
                 raise ValueError("Enrichment response JSON is not an object")
+            tags_val = _coerce_str_list(parsed.get("tags")) or list(default_tags or [])
             return DocumentEnrichment(
                 title=str(parsed.get("title") or title).strip() or title,
                 topic=str(parsed.get("topic") or default_topic or "未分类").strip() or "未分类",
-                tags=[
-                    str(x).strip()
-                    for x in (parsed.get("tags") or default_tags or [])
-                    if str(x).strip()
-                ],
+                tags=tags_val,
                 summary=str(parsed.get("summary") or "").strip(),
-                synonyms=[str(x).strip() for x in (parsed.get("synonyms") or []) if str(x).strip()],
-                hypothetical_questions=[
-                    str(x).strip()
-                    for x in (parsed.get("hypothetical_questions") or [])
-                    if str(x).strip()
-                ],
+                synonyms=_coerce_str_list(parsed.get("synonyms")),
+                hypothetical_questions=_coerce_str_list(parsed.get("hypothetical_questions")),
             )
         except Exception as exc:
             logger.warning("Document enrichment failed for '%s', using fallback: %s", title, exc)
@@ -466,11 +500,11 @@ class LLMClient:
             )
 
         prompt = (
-            "你是个人知识库检索精排器。请根据用户查询，对下面候选片段按真实相关性从高到低排序。\n"
+            "你是个人知识库检索精排器。请根据用户查询，对下面候选片段按真实相关性从高到低排序，并剔除明显无关的噪声候选。\n"
             f"用户查询：{query}\n\n"
             "候选列表：\n"
             + "\n".join(lines)
-            + f'\n\n请只输出 JSON：{{"ranked_ids": [最相关的编号列表，最多 {top_k} 个，按相关性降序]}}'
+            + f'\n\n请只输出 JSON：{{"ranked_ids": [相关编号列表，按相关性降序，最多 {top_k} 个；若全无关可返回空数组 []]}}'
         )
         try:
             raw = self._chat([{"role": "user", "content": prompt}], max_tokens=512)
@@ -490,13 +524,20 @@ class LLMClient:
                     cand_copy = dict(id_map[cid])
                     cand_copy["reranked"] = True
                     ordered.append(cand_copy)
+                    if len(ordered) >= top_k:
+                        break
 
-            for idx, cand in enumerate(candidates, start=1):
-                if idx not in seen_ids:
-                    ordered.append(dict(cand))
-                if len(ordered) >= top_k:
-                    break
-            return ordered[:top_k]
+            if ordered:
+                return ordered[:top_k]
+            if len(parsed["ranked_ids"]) == 0:
+                strong_fallback = [
+                    dict(c)
+                    for c in candidates
+                    if "fts_and_boost" in (c.get("matched_channels") or [])
+                    or "trigram" in (c.get("matched_channels") or [])
+                ]
+                return strong_fallback[:1]
+            return candidates[:top_k]
         except Exception as exc:
             logger.warning("Rerank failed, returning RRF order: %s", exc)
             return candidates[:top_k]
@@ -514,18 +555,35 @@ class LLMClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        try:
-            resp = httpx.post(
-                url,
-                json={"model": self.embedding_config.model.strip(), "input": texts},
-                headers=headers,
-                timeout=self.embedding_config.timeout_seconds,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") or []
-            data_sorted = sorted(data, key=lambda d: int(d.get("index", 0)))
-            return [list(map(float, item["embedding"])) for item in data_sorted if "embedding" in item]
-        except Exception as exc:
-            logger.warning("Optional embedding API call failed, skipping vectors: %s", exc)
-            return []
+        with self._client_lock:
+            if self._embed_client is None:
+                self._embed_client = httpx.Client(timeout=self.embedding_config.timeout_seconds)
+            client = self._embed_client
+
+        attempts = max(1, int(self.llm_config.max_retries))
+        base_delay = max(0.0, float(self.llm_config.retry_backoff_seconds))
+        for attempt in range(attempts):
+            try:
+                resp = client.post(
+                    url,
+                    json={"model": self.embedding_config.model.strip(), "input": texts},
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                data = payload.get("data") or []
+                data_sorted = sorted(data, key=lambda d: int(d.get("index", 0)))
+                return [
+                    list(map(float, item["embedding"]))
+                    for item in data_sorted
+                    if "embedding" in item
+                ]
+            except Exception as exc:
+                status_code = self._status_code_from_error(exc)
+                if status_code in _NON_RETRYABLE_STATUS or attempt + 1 >= attempts:
+                    logger.warning("Optional embedding API call failed, skipping vectors: %s", exc)
+                    return []
+                sleep_s = min(10.0, base_delay * (2**attempt))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        return []

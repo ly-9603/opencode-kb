@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from opencode_kb.parsers import split_frontmatter
 
-_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 _PAGE_MARKER_RE = re.compile(r"<!--\s*page:\s*(\d+)\s*-->")
@@ -180,6 +180,48 @@ def _split_long_block(text: str, max_chars: int, overlap_chars: int) -> list[str
             current = table_chunks[-1]
         else:
             lines = para.splitlines()
+            fence_match = _FENCE_OPEN_RE.match(lines[0]) if lines else None
+            if fence_match and len(lines) >= 2:
+                fence_open_line = lines[0]
+                fence_marker = fence_match.group(1)
+                last_cm = _FENCE_CLOSE_RE.match(lines[-1])
+                has_closing = bool(
+                    last_cm
+                    and last_cm.group(1)[0] == fence_marker[0]
+                    and len(last_cm.group(1)) >= len(fence_marker)
+                )
+                fence_close_line = lines[-1] if has_closing else fence_marker
+                body_lines = lines[1:-1] if has_closing else lines[1:]
+                overhead = len(fence_open_line) + len(fence_close_line) + 2
+                if max_chars > overhead + 40:
+                    cur_code: list[str] = [fence_open_line]
+                    cur_len = len(fence_open_line)
+                    for b_line in body_lines:
+                        add_len = 1 + len(b_line)
+                        if cur_len + add_len + 1 + len(fence_close_line) <= max_chars:
+                            cur_code.append(b_line)
+                            cur_len += add_len
+                        else:
+                            if len(cur_code) > 1:
+                                cur_code.append(fence_close_line)
+                                pieces.append("\n".join(cur_code))
+                                cur_code = [fence_open_line]
+                                cur_len = len(fence_open_line)
+                            if len(fence_open_line) + 1 + len(b_line) + 1 + len(fence_close_line) <= max_chars:
+                                cur_code.append(b_line)
+                                cur_len += 1 + len(b_line)
+                            else:
+                                inner_budget = max(80, max_chars - overhead)
+                                for start in range(0, len(b_line), inner_budget):
+                                    pieces.append(
+                                        f"{fence_open_line}\n{b_line[start : start + inner_budget]}\n{fence_close_line}"
+                                    )
+                    if len(cur_code) > 1:
+                        cur_code.append(fence_close_line)
+                        pieces.append("\n".join(cur_code))
+                    current = ""
+                    continue
+
             line_buf = ""
             for line in lines:
                 cand_line = f"{line_buf}\n{line}" if line_buf else line

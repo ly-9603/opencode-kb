@@ -102,39 +102,40 @@ class HybridSearcher:
         fts_and_query = self.tokenizer.build_fts5_and_query(query, extra_terms)
         tri_query = self.tokenizer.build_trigram_query(query, extra_terms)
 
-        doc_hits = self.storage.search_docs_fts(
-            fts_or_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
-        )
-        fts_hits = self.storage.search_fts(
-            fts_or_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
-        )
-        and_hits = (
-            self.storage.search_fts(
-                fts_and_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
+        with self.storage.connection_scope():
+            doc_hits = self.storage.search_docs_fts(
+                fts_or_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
             )
-            if fts_and_query
-            else []
-        )
-        tri_hits = (
-            self.storage.search_trigram(
-                tri_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
+            fts_hits = self.storage.search_fts(
+                fts_or_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
             )
-            if tri_query
-            else []
-        )
-
-        vec_hits: list[dict[str, Any]] = []
-        if self.llm is not None and self.llm.is_embedding_available():
-            q_vecs = self.llm.embed_texts([query])
-            if q_vecs:
-                vec_hits = self.storage.search_vectors(
-                    q_vecs[0],
-                    model=self.config.embedding.model.strip(),
-                    topic=topic,
-                    tag=tag,
-                    only_notes=only_notes,
-                    limit=pool_limit,
+            and_hits = (
+                self.storage.search_fts(
+                    fts_and_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
                 )
+                if fts_and_query
+                else []
+            )
+            tri_hits = (
+                self.storage.search_trigram(
+                    tri_query, topic=topic, tag=tag, only_notes=only_notes, limit=pool_limit
+                )
+                if tri_query
+                else []
+            )
+
+            vec_hits: list[dict[str, Any]] = []
+            if self.llm is not None and self.llm.is_embedding_available():
+                q_vecs = self.llm.embed_texts([query])
+                if q_vecs:
+                    vec_hits = self.storage.search_vectors(
+                        q_vecs[0],
+                        model=self.config.embedding.model.strip(),
+                        topic=topic,
+                        tag=tag,
+                        only_notes=only_notes,
+                        limit=pool_limit,
+                    )
 
         if not (doc_hits or fts_hits or and_hits or tri_hits or vec_hits):
             if (
@@ -222,24 +223,53 @@ class HybridSearcher:
                 target["matched_channels"].append("doc_semantic")
 
         ranked = sorted(fused.values(), key=lambda x: x["score"], reverse=True)
+        expanded_terms_used: list[str] = []
+
+        if (
+            _allow_zero_hit_expand
+            and not extra_terms
+            and len(ranked) == 1
+            and not and_hits
+            and not tri_hits
+            and self.config.llm.enable_query_expansion_on_zero_hits
+            and self.llm is not None
+            and self.llm.is_available()
+        ):
+            expanded = self.llm.expand_query(query)
+            if expanded:
+                expanded_terms_used = expanded
+                retry_hits, _ = self.search_detailed(
+                    query=query,
+                    extra_terms=expanded,
+                    topic=topic,
+                    tag=tag,
+                    only_notes=only_notes,
+                    top_k=max(effective_top_k, self.config.search.rerank_candidates),
+                    rerank=rerank,
+                    _allow_zero_hit_expand=False,
+                )
+                return retry_hits[:effective_top_k], expanded_terms_used
 
         max_per_doc = max(1, int(self.config.search.max_chunks_per_doc))
+        candidate_cap = max(int(self.config.search.rerank_candidates), effective_top_k)
         diverse_candidates: list[dict[str, Any]] = []
         seen_sections: set[tuple[str, str]] = set()
         doc_counts: dict[str, int] = {}
 
         for item in ranked:
-            sec_key = (str(item["doc_id"]), str(item["section_path"]))
-            if sec_key in seen_sections:
-                continue
+            section_label = str(item["section_path"])
+            if section_label != "正文":
+                sec_key = (str(item["doc_id"]), section_label)
+                if sec_key in seen_sections:
+                    continue
+                seen_sections.add(sec_key)
             d_cnt = doc_counts.get(str(item["doc_id"]), 0)
             if d_cnt >= max_per_doc:
                 continue
-            seen_sections.add(sec_key)
             doc_counts[str(item["doc_id"])] = d_cnt + 1
             item["score"] = round(float(item["score"]), 6)
             diverse_candidates.append(item)
-            if len(diverse_candidates) >= self.config.search.rerank_candidates:
+            if len(diverse_candidates) >= candidate_cap:
                 break
 
         if (
@@ -255,7 +285,7 @@ class HybridSearcher:
 
         for item in final_hits:
             item.pop("chunk_id", None)
-        return final_hits, []
+        return final_hits, expanded_terms_used
 
     def search(
         self,
