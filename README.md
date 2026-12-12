@@ -1,26 +1,24 @@
-# opencode-kb (v0.2.0)
+# opencode-kb (v2.0.0)
 
-面向 **Windows 与 Linux 独立内网个人使用** 的零权重、纯 PyPI、开源（MIT）AI 知识库与 MCP Server，专为 **`opencode` + `DeepSeek-V4.1-Flash-1017`** 协同设计。
+面向 **Windows 与 Linux 独立内网个人使用** 的零权重、纯 PyPI、开源（MIT）AI 知识库、**8 工具 MCP Server** 与 **零 CDN 本地 Web 控制台**，专为 **`opencode` + `DeepSeek-V4.1-Flash-1017`** 协同设计。
 
-## 核心架构特性
+> **2.0 说明**：`v2.0.0` 移除早期兼容迁移包袱，采用精简高效的 Schema 200（`docs_fts` 与纯分块 `chunks_fts` 职责分离）并新增内网即开即用的 `opencode-kb ui` 本地工作台。从旧版升级时，直接运行一次 `opencode-kb rebuild` 即可从现有 Markdown 无损生成 2.0 索引。
 
-在**不能放外部本地模型权重、不能拉 GitHub Release 二进制、无 Docker、无 GPU、但可通内网 PyPI 且已有 `DeepSeek-V4.1-Flash-1017` 对话/多模态 API** 的内网环境中，`opencode-kb` 采用 **“零本地权重 + 4 路加权单文件 SQLite 检索 + DeepSeek 写入期物化/并发视觉解析/精排 + LLM-Wiki”** 架构：
+---
 
-1. **100% 纯 PyPI 开源依赖（MIT / Apache 2.0）**：仅依赖 PyPI 标准包与预编译 wheel（`mcp`、`openai`、`httpx`、`pdfplumber`、`pypdfium2`、`python-docx`、`python-pptx`、`openpyxl`、`pydantic`、`pyyaml`、`Pillow`，可选 `jieba`），Windows 与 Linux 原生各自一条命令即装即用。
+## 核心特性
+
+1. **100% 纯 PyPI 开源依赖（MIT / Apache 2.0）**：仅依赖 PyPI 标准包与预编译 wheel（`mcp`、`openai`、`httpx`、`starlette`、`uvicorn`、`pdfplumber`、`pypdfium2`、`python-docx`、`python-pptx`、`openpyxl`、`pydantic`、`pyyaml`、`Pillow`，可选 `jieba`），Windows 与 Linux 原生各自一条命令即装即用，**无需 Docker、无需 GPU、无需拷贝任何外部模型权重**。
 2. **4 路加权中文混合检索 + 零命中自愈**：
    - **写入期长文目录感知语义物化**：超长文档自动提取全局 Markdown 目录（TOC）+ 首尾摘要送 `DeepSeek-V4.1-Flash-1017` 生成摘要、中英文同义词及反向问题。
-   - **4 路 RRF 融合**：文档级 `docs_fts`（防长文多块权重膨胀） + 分块 `chunks_fts`（`jieba` / 纯 Python 二元组 + 停用词过滤） + `AND` 核心词精准提权 + 中英边界分离的 `trigram` 子串检索；支持 `topic`、`tag` 与 `only_notes` 过滤。
-   - **零命中自扩展与 Listwise 精排**：零命中时自动向 DeepSeek 请求同义词扩检；命中后送 DeepSeek 做 Listwise 精排，带指数退避重试与无感离线降级。
-   - **未来内部 Embedding Hook**：配置 `EMBEDDING_API_URL` + `EMBEDDING_MODEL` 即可无痛启用第 5 路余弦向量检索（纯 Python `array('f')` 存储于 `chunk_vectors`，零 numpy 依赖）。
-3. **智能 PDF 视觉路由与并发解析**：
-   - 自动过滤页眉/页脚小 Logo，仅对扫描页、显著大图或稀疏文本矢量框图页触发 `pypdfium2` 渲染；
-   - 多页及 DOCX/PPTX 配图采用 `SHA-256` 去重后并发调用多模态接口转录 Markdown 表格与 Mermaid 架构图。
-4. **结构安全与原子落盘**：
-   - 分块器精确匹配变长代码围栏（` ``` ` / ` ```` `），超长 Markdown 表格切分时自动在每块顶部重复表头；
-   - 所有配置文件、Markdown、Wiki 页面均采用临时文件 + `os.replace` 原子写入，`init` 绝不把环境变量密钥写入 `kb_config.yaml`。
-5. **LLM-Wiki 与完整生命周期管理**：
-   - 自动维护 `wiki/INDEX.md`、`wiki/TAGS.md` 与主题页（>15 条时自动生成快速索引表）；
-   - `save_note` 支持 `overwrite` / `append` 追加模式，并支持 `list`、`delete`、`prune`、`add-term`、`doctor` 与 `rebuild`。
+   - **4 路 RRF 融合**：文档级 `docs_fts` + 纯分块 `chunks_fts`（`jieba` / 纯 Python 二元组 + 停用词过滤）+ `AND` 核心词精准提权 + 中英边界分离 `trigram` 子串检索；支持 `topic`、`tag` 与 `only_notes` 过滤。
+   - **零命中自扩展与 Listwise 精排**：零命中时自动向 DeepSeek 请求同义词扩检；命中后送 DeepSeek 做 Listwise 精排，带指数退避重试与离线降级。
+   - **可选内部 Embedding Hook**：配置 `EMBEDDING_API_URL` + `EMBEDDING_MODEL` 即可启用第 5 路余弦向量检索（纯 Python `array('f')` 存储于 `chunk_vectors`，零 numpy 依赖）。
+3. **零 CDN 本地 Web 控制台（`opencode-kb ui`）**：
+   - 采用清晰“工程人话”与自解释布局，零外部 CDN/字体请求、内置严格 CSP 安全响应头；
+   - 支持 **检索与精读**（同义词扩检、毫秒耗时显示、章节目录跳转、PDF/PPT 提取附图画廊预览）、**Wiki 地图**（`INDEX`/`TAGS`/主题页）、**沉淀笔记**（覆盖/追加双模式 + 已有标题自动补全）、**入库与维护**（拖拽上传直接入库、增量扫描、清理、重建、Doctor 自检、自定义词典热添加与浅色/深色/跟随系统主题切换）。
+4. **智能 PDF 视觉路由与并发解析**：自动过滤页眉/页脚小 Logo，仅对扫描页、显著大图及稀疏文本矢量框图页触发 `pypdfium2` 渲染；DOCX/PPTX 配图按 `SHA-256` 去重后并发调用多模态接口转录 Markdown 表格与 Mermaid 架构图。
+5. **结构安全与原子落盘**：分块器精确匹配变长代码围栏，超长 Markdown 表格切分时自动在续块顶部重复表头；配置、Markdown 与 Wiki 全部采用临时文件 + `os.replace` 原子写入。
 
 ---
 
@@ -31,13 +29,13 @@ my-kb/
 ├── raw/                     # 原始 PDF / Word / PPT / Excel / Markdown / 代码
 ├── docs/                    # 解析后的规范 Markdown（含 YAML Frontmatter）
 │   └── assets/<doc_id>/     # 提取的扫描页/架构图 PNG
-├── notes/                   # opencode 通过 kb_save_note 沉淀或追加的笔记
+├── notes/                   # 通过 kb_save_note 或 Web 控制台沉淀/追加的笔记
 ├── wiki/
 │   ├── INDEX.md             # 全局知识地图
 │   ├── TAGS.md              # 全局标签索引
 │   └── <topic>.md           # 主题摘要导航页
 ├── .kb/
-│   ├── kb_index.sqlite      # 单文件索引（Schema v2，含自动迁移，可随时重建）
+│   ├── kb_index.sqlite      # 单文件索引（Schema 200，可随时 rebuild 重建）
 │   └── custom_dict.txt      # 内网专有名词/缩写词典（修改后热重载）
 └── kb_config.yaml           # 配置文件
 ```
@@ -47,7 +45,7 @@ my-kb/
 ## 快速安装（Windows & Linux 通用）
 
 ```bash
-git clone <你的源码地址>/opencode-kb.git
+git clone https://github.com/ly-9603/opencode-kb.git
 cd opencode-kb
 
 pip install -e .
@@ -56,24 +54,35 @@ pip install jieba   # 可选推荐，若内网 PyPI 有提供
 
 ---
 
-## 初始化、配置与接入 `opencode`
+## 初始化、配置与启动方式
+
+### 1. 初始化与配置
 
 ```bash
 opencode-kb init --kb-root D:/my-kb        # Linux 替换为 ~/my-kb
 ```
 
-通过环境变量（推荐，优先级高于 YAML）或 `kb_config.yaml` 配置内网模型：
+通过环境变量（推荐，优先级高于 YAML）或 `kb_config.yaml`（参考 [kb_config.example.yaml](kb_config.example.yaml)）配置内网模型：
 - `KB_ROOT`：知识库目录
 - `LLM_BASE_URL`：内网 OpenAI 兼容接口地址
 - `DEEPSEEK_API_KEY`（或 `LLM_API_KEY`）：接口密钥
 - `LLM_MODEL`：默认 `DeepSeek-V4.1-Flash-1017`
 - 可选向量检索：`EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`
 
-将 [opencode.json.example](opencode.json.example) 与 [AGENTS.md.example](AGENTS.md.example) 合并至 `~/.config/opencode/` 即可开箱协同。
+### 2. 启动本地 Web 控制台（推荐日常整理与可视化精读）
+
+```bash
+opencode-kb ui --kb-root D:/my-kb --open
+# 默认监听 http://127.0.0.1:8182/
+```
+
+### 3. 接入 `opencode`
+
+将 [opencode.json.example](opencode.json.example) 与 [AGENTS.md.example](AGENTS.md.example) 合并至 `~/.config/opencode/` 即可通过 `stdio`（或 Linux 常驻 HTTP）调用知识库。
 
 ---
 
-## 日常 CLI 命令
+## 常用 CLI 命令
 
 ```bash
 # 增量入库 raw/ 或指定目录（SHA-256 跳过未变更文件）
@@ -89,14 +98,16 @@ opencode-kb search "内存溢出" --tag oom --notes-only --extra OOM --kb-root D
 opencode-kb save-note --kb-root D:/my-kb --title "K8s OOM排查" --topic "运维" --tags "k8s,oom" --content "..."
 opencode-kb save-note --kb-root D:/my-kb --title "K8s OOM排查" --topic "运维" --append --content "补充 cgroup v2 核对步骤"
 
-# 浏览条目、Wiki 与健康诊断
+# 浏览条目、标签、Wiki 与健康诊断
 opencode-kb list --topic "运维" --kb-root D:/my-kb
+opencode-kb tags --kb-root D:/my-kb
 opencode-kb wiki TAGS --kb-root D:/my-kb
 opencode-kb doctor --check-llm --kb-root D:/my-kb
 
-# 删除指定条目 / 清理失效孤儿记录 / 从 Markdown 重建索引
+# 删除条目 / 清理失效记录 / 清空失败日志 / 重建索引
 opencode-kb delete <doc_id> --delete-files --kb-root D:/my-kb
 opencode-kb prune --kb-root D:/my-kb
+opencode-kb clear-failures --kb-root D:/my-kb
 opencode-kb rebuild --kb-root D:/my-kb
 ```
 
