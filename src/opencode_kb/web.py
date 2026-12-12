@@ -46,12 +46,57 @@ _SECURITY_HEADERS = {
 }
 
 
+def _extract_hostname(raw_host: str) -> str:
+    val = raw_host.strip()
+    if not val:
+        return ""
+    if val.count(":") > 1 and not val.startswith("["):
+        val = f"[{val}]"
+    try:
+        return (urllib.parse.urlsplit(f"http://{val}").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Any) -> Response:
-        response = await call_next(request)
+    def __init__(self, app: Any, allowed_hosts: set[str] | None = None) -> None:
+        super().__init__(app)
+        self.allowed_hosts = allowed_hosts or {"127.0.0.1", "localhost", "::1", "testserver"}
+
+    @staticmethod
+    def _attach_headers(response: Response) -> Response:
         for key, value in _SECURITY_HEADERS.items():
             response.headers.setdefault(key, value)
         return response
+
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        host_header = request.headers.get("host", "")
+        if host_header:
+            hostname = _extract_hostname(host_header)
+            if hostname not in self.allowed_hosts:
+                return self._attach_headers(
+                    _err("拒绝非本机回环 Host 访问，请在本地通过 127.0.0.1 或 localhost 访问。", status_code=403)
+                )
+
+        if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return self._attach_headers(
+                    _err("出于本地安全限制，已拦截跨站写入请求。", status_code=403)
+                )
+            origin = (request.headers.get("origin") or "").strip()
+            if origin:
+                try:
+                    origin_host = (urllib.parse.urlsplit(origin).hostname or "").lower()
+                except ValueError:
+                    origin_host = ""
+                if origin_host not in self.allowed_hosts:
+                    return self._attach_headers(
+                        _err("出于本地安全限制，已拦截非同源写入请求。", status_code=403)
+                    )
+
+        response = await call_next(request)
+        return self._attach_headers(response)
 
 
 def _parse_bool_param(val: str | None, default: bool = False) -> bool:
@@ -222,6 +267,46 @@ def create_web_app(
             return JSONResponse(res, status_code=404)
         return JSONResponse(res)
 
+    async def api_update_doc(request: Request) -> JSONResponse:
+        doc_id = urllib.parse.unquote(request.path_params.get("doc_id", "")).strip()
+        if not doc_id:
+            return _err("缺少要更新的文档编号。", status_code=400)
+        try:
+            payload = await request.json()
+        except Exception:
+            return _err("请求体必须是合法 JSON。", status_code=400)
+        if not isinstance(payload, dict):
+            return _err("请求体格式不正确。", status_code=400)
+
+        topic_val = payload.get("topic")
+        topic: str | None = (str(topic_val).strip() or None) if topic_val is not None else None
+        raw_tags = payload.get("tags")
+        tags: list[str] | None
+        if raw_tags is None:
+            tags = None
+        elif isinstance(raw_tags, str):
+            tags = [t.strip() for t in raw_tags.replace("，", ",").split(",") if t.strip()]
+        elif isinstance(raw_tags, list):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        else:
+            return _err("tags 必须是字符串或数组。", status_code=400)
+        summary_val = payload.get("summary")
+        summary: str | None = str(summary_val).strip() if summary_val is not None else None
+        title_val = payload.get("title")
+        title: str | None = (str(title_val).strip() or None) if title_val is not None else None
+
+        res = await run_in_threadpool(
+            kb.update_doc_metadata,
+            doc_id,
+            topic=topic,
+            tags=tags,
+            summary=summary,
+            title=title,
+        )
+        if not res.get("updated"):
+            return JSONResponse(res, status_code=404)
+        return JSONResponse(res)
+
     async def api_ingest(request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -230,6 +315,12 @@ def create_web_app(
         if not isinstance(payload, dict):
             return _err("请求体格式不正确。", status_code=400)
         target = payload.get("path") or None
+        allowed_ingest, resolved_target = kb.is_ingest_path_allowed_for_web(target)
+        if not allowed_ingest:
+            return _err(
+                f"出于本地安全限制，网页端仅允许入库知识库根目录或配置白名单内的目录：{resolved_target}",
+                status_code=403,
+            )
         force = bool(payload.get("force", False))
         use_llm = bool(payload.get("use_llm", True))
         try:
@@ -334,6 +425,28 @@ def create_web_app(
         check_llm = _parse_bool_param(request.query_params.get("check_llm"), default=False)
         return JSONResponse(kb.doctor(check_llm=check_llm))
 
+    async def api_lint(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        with_llm = bool(payload.get("with_llm", False)) if isinstance(payload, dict) else False
+        res = await run_in_threadpool(kb.lint_kb, with_llm=with_llm)
+        return JSONResponse(res)
+
+    async def api_enrich(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        only_fallback = bool(payload.get("only_fallback", True))
+        raw_limit = payload.get("limit")
+        limit = int(raw_limit) if isinstance(raw_limit, int) and raw_limit > 0 else None
+        res = await run_in_threadpool(kb.enrich_docs, only_fallback=only_fallback, limit=limit)
+        return JSONResponse(res)
+
     routes = [
         Route("/", index_page, methods=["GET"]),
         Route("/assets/{filename:str}", static_asset, methods=["GET"]),
@@ -343,6 +456,7 @@ def create_web_app(
         Route("/api/docs", api_docs, methods=["GET"]),
         Route("/api/search", api_search, methods=["GET"]),
         Route("/api/doc/{doc_id:path}", api_read_doc, methods=["GET"]),
+        Route("/api/doc/{doc_id:path}", api_update_doc, methods=["PATCH"]),
         Route("/api/doc/{doc_id:path}", api_delete_doc, methods=["DELETE"]),
         Route("/api/notes", api_save_note, methods=["POST"]),
         Route("/api/ingest", api_ingest, methods=["POST"]),
@@ -353,10 +467,17 @@ def create_web_app(
         Route("/api/rebuild", api_rebuild, methods=["POST"]),
         Route("/api/clear-failures", api_clear_failures, methods=["POST"]),
         Route("/api/doctor", api_doctor, methods=["GET"]),
+        Route("/api/lint", api_lint, methods=["POST"]),
+        Route("/api/enrich", api_enrich, methods=["POST"]),
     ]
 
+    allowed_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
+    cfg_host = _extract_hostname(cfg.web.host)
+    if cfg_host and cfg_host not in {"0.0.0.0", "::"}:
+        allowed_hosts.add(cfg_host)
+
     app = Starlette(routes=routes)
-    app.add_middleware(_SecurityHeadersMiddleware)
+    app.add_middleware(_SecurityHeadersMiddleware, allowed_hosts=allowed_hosts)
     return app
 
 
@@ -375,7 +496,8 @@ def run_web_console(
 
     bind_host = host or config.web.host
     bind_port = port or config.web.port
-    url = f"http://{bind_host}:{bind_port}/"
+    open_host = "127.0.0.1" if bind_host.strip() in {"0.0.0.0", "::", ""} else bind_host
+    url = f"http://{open_host}:{bind_port}/"
 
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
