@@ -126,6 +126,34 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_flags(p_rebuild)
     p_rebuild.add_argument("--use-llm", action="store_true", help="Re-run LLM enrichment during rebuild")
 
+    p_update = sub.add_parser("update-doc", help="Update topic, tags, summary, or title for an indexed entry")
+    add_common_flags(p_update)
+    p_update.add_argument("doc_id", help="Exact doc_id, relative md_path, source_path, or title")
+    p_update.add_argument("--topic", default=None, help="New topic name")
+    p_update.add_argument("--tags", default=None, help="Comma-separated replacement tags")
+    p_update.add_argument("--summary", default=None, help="New summary text")
+    p_update.add_argument("--title", default=None, help="New title")
+
+    p_enrich = sub.add_parser("enrich", help="Run DeepSeek semantic enrichment on fallback/offline entries")
+    add_common_flags(p_enrich)
+    p_enrich.add_argument("--all", action="store_true", help="Re-enrich all entries instead of only fallback ones")
+    p_enrich.add_argument("--limit", type=int, default=None, help="Max entries to enrich in one run")
+
+    p_lint = sub.add_parser("lint", help="Audit knowledge base consistency and orphan assets")
+    add_common_flags(p_lint)
+    p_lint.add_argument("--with-llm", action="store_true", help="Include optional DeepSeek consistency hints")
+
+    p_init_oc = sub.add_parser("init-opencode", help="Generate opencode.json and AGENTS.md snippets")
+    add_common_flags(p_init_oc)
+    p_init_oc.add_argument("--project-dir", default=".", help="Target project directory (default: current dir)")
+    p_init_oc.add_argument("--force", action="store_true", help="Overwrite existing opencode-kb entries")
+
+    p_watch = sub.add_parser("watch", help="Poll raw/ directory and ingest changes automatically")
+    add_common_flags(p_watch)
+    p_watch.add_argument("--interval", type=float, default=3.0, help="Polling interval in seconds (default: 3.0)")
+    p_watch.add_argument("--no-llm", action="store_true", help="Skip all LLM calls during watch ingestion")
+    p_watch.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
+
     p_status = sub.add_parser("status", help="Show knowledge base statistics")
     add_common_flags(p_status)
 
@@ -260,6 +288,46 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "rebuild":
         _print_json(service.rebuild_index(use_llm=args.use_llm))
+        return 0
+
+    if args.command == "update-doc":
+        parsed_tags = (
+            [t.strip() for t in args.tags.replace("，", ",").split(",") if t.strip()]
+            if args.tags is not None
+            else None
+        )
+        res = service.update_doc_metadata(
+            doc_id=args.doc_id,
+            topic=args.topic,
+            tags=parsed_tags,
+            summary=args.summary,
+            title=args.title,
+        )
+        _print_json(res)
+        return 0 if res.get("updated") else 1
+
+    if args.command == "enrich":
+        res = service.enrich_docs(only_fallback=not args.all, limit=args.limit)
+        _print_json(res)
+        return 0 if res.get("failed", 0) == 0 else 1
+
+    if args.command == "lint":
+        res = service.lint_kb(with_llm=args.with_llm)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "init-opencode":
+        _print_json(service.init_opencode_config(project_dir=args.project_dir, force=args.force))
+        return 0
+
+    if args.command == "watch":
+        _print_json(
+            service.watch_raw(
+                interval=args.interval,
+                use_llm=not args.no_llm,
+                once=args.once,
+            )
+        )
         return 0
 
     if args.command == "status":
