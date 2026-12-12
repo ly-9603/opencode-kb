@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 from conftest import FakeLLMClient, write_sample_docx, write_scanned_image_pdf
 
 from opencode_kb.config import KBConfig, load_config
-from opencode_kb.pipeline import KnowledgeBaseService
+from opencode_kb.pipeline import KnowledgeBaseService, UploadTooLargeError
 
 
 def test_config_secret_isolation_and_env_precedence(
@@ -79,6 +80,26 @@ def test_end_to_end_lifecycle_append_delete_prune_and_doctor(fake_llm_config: KB
     assert "容器发生 OOM" in full_note["content"]
     assert "追加记录" in full_note["content"]
     assert "swap 监控" in full_note["content"]
+    assert "现象" in full_note["available_sections"]
+    assert "解法" in " ".join(full_note["available_sections"])
+
+    # Upload validation + asset path traversal guard
+    up_res = service.upload_and_ingest("快速上传.md", "# 上传标题\n\n正文验证。".encode("utf-8"))
+    assert up_res["ingested"] == 1
+    assert up_res["saved_raw_path"] == "raw/快速上传.md"
+
+    with pytest.raises(ValueError):
+        service.upload_and_ingest("bad.exe", b"mz")
+
+    fake_llm_config.web.max_upload_mb = 1
+    with pytest.raises(UploadTooLargeError):
+        service.upload_and_ingest("huge.txt", b"x" * (1024 * 1024 + 10))
+
+    assert service.resolve_asset_path("../../kb_config.yaml") is None
+
+    # List tags and clear failures
+    assert service.list_tags()["total"] >= 1
+    assert service.clear_failures()["cleared"] == 1
 
     # TAGS wiki & list_docs
     tags_wiki = service.browse_wiki("TAGS")
@@ -101,8 +122,9 @@ def test_end_to_end_lifecycle_append_delete_prune_and_doctor(fake_llm_config: KB
     # Rebuild from remaining docs/ and verify doctor
     fake_llm_config.db_path.unlink()
     rebuild_res = service.rebuild_index(use_llm=False)
-    assert rebuild_res["rebuilt_entries"] == 1
+    assert rebuild_res["rebuilt_entries"] == 2
 
     diag = service.doctor(check_llm=False)
     assert diag["db_integrity_ok"] is True
     assert diag["dependencies"]["pdfplumber"] is True
+    assert diag["dependencies"]["starlette"] is True

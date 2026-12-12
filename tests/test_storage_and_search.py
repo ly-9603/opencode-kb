@@ -1,9 +1,8 @@
-"""Tests for SQLite storage v2, migration, 4-channel search, vector hook, and LLM retries."""
+"""Tests for 2.0 lean SQLite storage, 4-channel search, vector hook, and LLM retries."""
 
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -144,7 +143,7 @@ def test_zero_hit_auto_query_expansion_and_rerank(fake_llm_config: KBConfig) -> 
     assert len(fb_hits) == 2
 
 
-def test_optional_vector_channel_and_v1_migration(embedding_kb_config: KBConfig, tmp_path: Path) -> None:
+def test_optional_vector_channel_and_2_0_lean_schema(embedding_kb_config: KBConfig) -> None:
     # 1) Test optional vector storage + search channel
     storage = KBStorage(embedding_kb_config.db_path)
     tok = HybridTokenizer()
@@ -158,7 +157,7 @@ def test_optional_vector_channel_and_v1_migration(embedding_kb_config: KBConfig,
         "content_hash": "hv1",
         "title": "向量检索通道验证",
         "topic": "架构",
-        "tags": ["vector"],
+        "tags": ["vector", "sqlite"],
         "summary": "测试纯 Python array float 向量存储。",
         "synonyms": "",
         "hypothetical_questions": "",
@@ -182,7 +181,7 @@ def test_optional_vector_channel_and_v1_migration(embedding_kb_config: KBConfig,
         ],
         {
             "title_tok": tok.tokenize_for_index(doc_rec["title"]),
-            "tags_tok": tok.tokenize_for_index("vector"),
+            "tags_tok": tok.tokenize_for_index("vector sqlite"),
             "summary_tok": tok.tokenize_for_index(doc_rec["summary"]),
             "synonyms_tok": "",
             "questions_tok": "",
@@ -196,39 +195,20 @@ def test_optional_vector_channel_and_v1_migration(embedding_kb_config: KBConfig,
     assert len(hits) == 1
     assert "vector" in hits[0]["matched_channels"]
 
-    # 2) Test automatic v1 -> v2 schema migration
-    legacy_db = tmp_path / "legacy.sqlite"
-    conn = sqlite3.connect(str(legacy_db))
-    conn.executescript(
-        """
-        CREATE TABLE documents (
-            doc_id TEXT PRIMARY KEY, source_path TEXT, md_path TEXT NOT NULL, source_type TEXT NOT NULL,
-            content_hash TEXT NOT NULL, title TEXT NOT NULL, topic TEXT NOT NULL, tags_json TEXT NOT NULL,
-            summary TEXT NOT NULL, synonyms TEXT NOT NULL, hypothetical_questions TEXT NOT NULL,
-            word_count INTEGER NOT NULL, page_count INTEGER NOT NULL, assets_json TEXT NOT NULL,
-            is_note INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE TABLE chunks (
-            chunk_id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT NOT NULL, chunk_index INTEGER NOT NULL,
-            section_path TEXT NOT NULL, page_num INTEGER, content TEXT NOT NULL, char_count INTEGER NOT NULL
-        );
-        INSERT INTO documents VALUES (
-            'old-1', 'raw/old.md', 'docs/旧主题/old-1.md', 'markdown', 'hash',
-            '旧版迁移文档', '旧主题', '["legacy"]', '旧版摘要信息', '旧词', '旧问题',
-            10, 1, '[]', 0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'
-        );
-        INSERT INTO chunks (doc_id, chunk_index, section_path, page_num, content, char_count)
-        VALUES ('old-1', 0, '正文', 1, '旧版正文内容', 6);
-        PRAGMA user_version = 1;
-        """
-    )
-    conn.commit()
-    conn.close()
+    # 2) Verify clean 2.0 schema (user_version == 200, lean 5-col chunks_fts, list_tags, clear_failures)
+    with sqlite3.connect(str(embedding_kb_config.db_path)) as conn:
+        ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+        assert ver == 200
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(chunks_fts);").fetchall()]
+        assert cols == ["chunk_id", "doc_id", "title_tok", "section_tok", "content_tok"]
 
-    migrated = KBStorage(legacy_db)
-    doc_hits = migrated.search_docs_fts(tok.build_fts5_match_query("旧版迁移文档"))
-    assert len(doc_hits) == 1
-    assert doc_hits[0]["doc_id"] == "old-1"
+    tags = storage.list_tags()
+    assert {t["tag"] for t in tags} == {"vector", "sqlite"}
+
+    storage.record_failure("raw/broken.pdf", "corrupt")
+    assert len(storage.list_failures()) == 1
+    assert storage.clear_failures() == 1
+    assert storage.list_failures() == []
 
 
 def test_llm_transient_retry_and_non_retryable(fake_llm_config: KBConfig) -> None:
