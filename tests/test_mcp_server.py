@@ -1,4 +1,4 @@
-"""Tests for 8-tool FastMCP registration, invocation, and stdio stdout hygiene."""
+"""Tests for 10-tool FastMCP registration, annotations, resources, prompts, and stdio stdout hygiene."""
 
 from __future__ import annotations
 
@@ -36,7 +36,9 @@ def test_mcp_server_8_tools_and_stdout_hygiene(fake_llm_config: KBConfig, capsys
         "kb_browse_wiki",
         "kb_search",
         "kb_read_doc",
+        "kb_read_asset",
         "kb_save_note",
+        "kb_update_doc",
         "kb_ingest",
         "kb_list_docs",
         "kb_delete",
@@ -121,9 +123,16 @@ def test_mcp_tool_annotations_and_boundary_behaviors(fake_llm_config: KBConfig) 
 
     mcp = create_mcp_server(config=fake_llm_config, service=service)
     tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
-    assert len(tools) == 8
+    assert len(tools) == 10
 
-    readonly_tools = {"kb_browse_wiki", "kb_search", "kb_read_doc", "kb_list_docs", "kb_status"}
+    readonly_tools = {
+        "kb_browse_wiki",
+        "kb_search",
+        "kb_read_doc",
+        "kb_read_asset",
+        "kb_list_docs",
+        "kb_status",
+    }
     for name, tool in tools.items():
         assert tool.title, f"{name} missing title"
         assert tool.annotations is not None, f"{name} missing annotations"
@@ -136,7 +145,7 @@ def test_mcp_tool_annotations_and_boundary_behaviors(fake_llm_config: KBConfig) 
             assert tool.annotations.readOnlyHint is False
             assert tool.annotations.destructiveHint is False
             assert tool.annotations.idempotentHint is False
-        elif name == "kb_ingest":
+        elif name in {"kb_ingest", "kb_update_doc"}:
             assert tool.annotations.readOnlyHint is False
             assert tool.annotations.destructiveHint is False
             assert tool.annotations.idempotentHint is True

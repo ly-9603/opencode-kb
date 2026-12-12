@@ -1,4 +1,4 @@
-"""MCP Server exposing 8 opencode-kb tools via FastMCP (stdio or streamable-http)."""
+"""MCP Server exposing 10 opencode-kb tools, resources, and prompts via FastMCP."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 import sys
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 from opencode_kb.config import KBConfig, load_config
@@ -39,11 +39,11 @@ def create_mcp_server(
     mcp = FastMCP(
         name="opencode-kb",
         instructions=(
-            "个人内网知识库 MCP 服务。宏观/对比问题先调用 kb_browse_wiki；"
+            "个人内网知识库 MCP 服务。宏观/对比问题先调用 kb_browse_wiki 或读取 kb://wiki/index；"
             "具体查询调用 kb_search（若命中为空可补充 2~5 个同义词或缩写到 extra_terms），"
-            "再结合 kb_read_doc 精读原文（若截断或章节未命中，可依据返回的 available_sections 分段读取）；"
-            "需要沉淀或追加排障经验时调用 kb_save_note；入库新文档调用 kb_ingest；"
-            "管理与诊断可使用 kb_list_docs、kb_delete 与 kb_status。"
+            "再结合 kb_read_doc（或 kb://doc/{doc_id}）精读原文，遇到架构图/截图资产时可调用 kb_read_asset 查看原图；"
+            "需要沉淀或追加排障经验时调用 kb_save_note；整理已有条目主题与标签时调用 kb_update_doc；"
+            "入库新文档调用 kb_ingest；管理与诊断可使用 kb_list_docs、kb_delete 与 kb_status。"
         ),
         host=host,
         port=port,
@@ -263,6 +263,56 @@ def create_mcp_server(
         return kb_service.delete_doc(doc_id=doc_id, delete_files=delete_files)
 
     @mcp.tool(
+        title="读取文档关联图片",
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    def kb_read_asset(asset_path: str) -> Image:
+        """读取知识库 docs/assets/ 下的提取附图（如架构图或扫描页 PNG）以供多模态模型直接识图。
+
+        Args:
+            asset_path: kb_read_doc 返回的 assets 相对路径（例如 docs/assets/doc-xxx/page_001.png）
+        """
+        resolved = kb_service.resolve_asset_path(asset_path)
+        if resolved is None:
+            raise ValueError(f"找不到有效的附图文件或路径越界：{asset_path}")
+        return Image(path=str(resolved))
+
+    @mcp.tool(
+        title="更新文档分类与标签",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    def kb_update_doc(
+        doc_id: str,
+        topic: str | None = None,
+        tags: list[str] | None = None,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        """更新已有文档或笔记的主题分类、标签列表或摘要（不修改正文），并同步更新索引与 Wiki。
+
+        Args:
+            doc_id: 精确的 doc_id、相对 md_path、source_path 或完整标题
+            topic: 可选，新的主题名称（若变化将自动迁移到对应主题目录）
+            tags: 可选，新的标签列表（覆盖旧标签）
+            summary: 可选，新的摘要说明
+        """
+        return kb_service.update_doc_metadata(
+            doc_id=doc_id,
+            topic=topic,
+            tags=tags,
+            summary=summary,
+        )
+
+    @mcp.tool(
         title="查看知识库统计与诊断状态",
         annotations=ToolAnnotations(
             readOnlyHint=True,
@@ -274,6 +324,61 @@ def create_mcp_server(
     def kb_status() -> dict[str, Any]:
         """查看知识库条目统计、主题分布、分词器/模型状态以及入库失败记录。"""
         return kb_service.status()
+
+    @mcp.resource(
+        "kb://wiki/index",
+        name="wiki-index",
+        description="知识库全局主题索引 INDEX.md",
+        mime_type="text/markdown",
+    )
+    def wiki_index_resource() -> str:
+        return kb_service.browse_wiki(topic=None)
+
+    @mcp.resource(
+        "kb://wiki/tags",
+        name="wiki-tags",
+        description="知识库全局标签索引 TAGS.md",
+        mime_type="text/markdown",
+    )
+    def wiki_tags_resource() -> str:
+        return kb_service.browse_wiki(topic="TAGS")
+
+    @mcp.resource(
+        "kb://doc/{doc_id}",
+        name="doc-markdown",
+        description="按 doc_id 读取完整文档 Markdown",
+        mime_type="text/markdown",
+    )
+    def doc_markdown_resource(doc_id: str) -> str:
+        res = kb_service.read_doc(doc_id=doc_id)
+        if not res.get("found"):
+            raise ValueError(str(res.get("error") or f"找不到文档：{doc_id}"))
+        return str(res.get("content") or "")
+
+    @mcp.prompt(
+        name="kb_research_topic",
+        description="按先 Wiki 定位、再混合检索与精读/看图的流程深入调研知识库",
+    )
+    def kb_research_topic(question: str) -> str:
+        return (
+            f"请围绕问题“{question}”查询个人知识库：\n"
+            "1. 先调用 `kb_browse_wiki` 了解相关主题与现有条目概览；\n"
+            "2. 再调用 `kb_search` 执行混合检索（必要时在 `extra_terms` 中补充 2~5 个中英文同义词或报错码）；\n"
+            "3. 对高相关结果调用 `kb_read_doc` 分章节精读原文；若包含架构图/流程图，调用 `kb_read_asset` 查看原图；\n"
+            "4. 仅依据查到的条目内容作答，并明确标注引用的 `doc_id`、标题与章节。"
+        )
+
+    @mcp.prompt(
+        name="kb_capture_troubleshooting_note",
+        description="将一次故障排查或实践总结沉淀为结构化经验笔记",
+    )
+    def kb_capture_troubleshooting_note(issue: str, resolution: str) -> str:
+        return (
+            "请调用 `kb_save_note` 把以下排查经验整理为结构化 Markdown 笔记（含问题现象、根因分析、修复步骤与验证方法）：\n"
+            f"- 问题描述：{issue}\n"
+            f"- 解决过程与结论：{resolution}\n"
+            "若知识库中已存在同主题排障记录，优先使用 `mode='append'` 追加；否则新建笔记并选择贴近的 `topic` 与精炼 `tags`。"
+        )
 
     return mcp
 
