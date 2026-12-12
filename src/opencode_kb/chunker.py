@@ -81,6 +81,28 @@ def _safe_overlap_tail(text: str, overlap_chars: int) -> str:
     return tail
 
 
+def _safe_line_overlap(text: str, overlap_chars: int) -> str:
+    """Return trailing whole lines up to overlap_chars, stopping at code fences or table dividers."""
+    if overlap_chars <= 0 or not text:
+        return ""
+    kept: list[str] = []
+    total = 0
+    for ln in reversed(text.splitlines()):
+        if not ln.strip():
+            continue
+        if "```" in ln or "~~~" in ln or _TABLE_SEP_RE.match(ln):
+            break
+        added_len = len(ln) + (1 if kept else 0)
+        if total + added_len > overlap_chars:
+            break
+        kept.append(ln)
+        total += added_len
+    if not kept:
+        return ""
+    kept.reverse()
+    return "\n".join(kept)
+
+
 def _split_paragraphs_keeping_fences(text: str) -> list[str]:
     """Split text on blank lines while keeping fenced code blocks intact."""
     blocks: list[str] = []
@@ -164,10 +186,20 @@ def _split_long_block(text: str, max_chars: int, overlap_chars: int) -> list[str
                 if len(cand_line) <= max_chars:
                     line_buf = cand_line
                 else:
+                    overlap_prefix = ""
                     if line_buf:
                         pieces.append(line_buf)
+                        if (
+                            "```" not in line
+                            and "~~~" not in line
+                            and not _TABLE_SEP_RE.match(line)
+                        ):
+                            overlap_prefix = _safe_line_overlap(line_buf, overlap_chars)
                     if len(line) <= max_chars:
-                        line_buf = line
+                        if overlap_prefix and len(overlap_prefix) + 1 + len(line) <= max_chars:
+                            line_buf = f"{overlap_prefix}\n{line}"
+                        else:
+                            line_buf = line
                     else:
                         step = max(max_chars - overlap_chars, max_chars // 2, 100)
                         for start in range(0, len(line), step):

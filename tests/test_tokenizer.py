@@ -77,3 +77,26 @@ def test_stopword_filtering_and_and_query_and_trigram_boundaries() -> None:
     fts_esc = tok.build_fts5_match_query('DeepSeek-V4.1: "OOM" OR NOT (foo)')
     assert '""' not in fts_esc
     assert " OR " in fts_esc
+
+
+def test_fullwidth_ascii_and_chinese_punctuation_normalization() -> None:
+    tok = HybridTokenizer()
+    tokens = tok.tokenize("“Ｋ８ｓ”与【ＥＲＲ＿９０４２】‘Ｔｉｍｅｏｕｔ’、ＡＢＣ《文档》")
+
+    assert "k8s" in tokens
+    assert "err_9042" in tokens
+    assert "err" in tokens
+    assert "9042" in tokens
+    assert "timeout" in tokens
+    assert "abc" in tokens
+
+    fts_or = tok.build_fts5_match_query("Ｋ８ｓ内存溢出")
+    assert '"k8s"' in fts_or
+
+    fts_and = tok.build_fts5_and_query("Ｋ８ｓ　ＥＲＲ＿９０４２")
+    assert '"k8s"' in fts_and
+    assert '"err_9042"' in fts_and
+
+    tri = tok.build_trigram_query("Ｋ８ｓ“内存溢出”")
+    assert '"K8s"' in tri
+    assert '"内存溢出"' in tri

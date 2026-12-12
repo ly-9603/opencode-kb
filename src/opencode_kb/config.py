@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -244,7 +245,9 @@ def load_config(
     env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS", "").strip()
     if env_timeout:
         try:
-            cfg.llm.timeout_seconds = float(env_timeout)
+            parsed_timeout = float(env_timeout)
+            if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                cfg.llm.timeout_seconds = parsed_timeout
         except ValueError:
             pass
 

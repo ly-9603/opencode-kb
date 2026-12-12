@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from opencode_kb import __version__
 from opencode_kb.config import load_config
+from opencode_kb.parsers import read_text_smart
 from opencode_kb.pipeline import KnowledgeBaseService
 from opencode_kb.server import create_mcp_server
 
@@ -31,6 +33,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="opencode-kb",
         description="Zero-weight cross-platform personal AI knowledge base for OpenCode",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"opencode-kb {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -66,10 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_note = sub.add_parser("save-note", help="Save, update, or append a knowledge note")
     add_common_flags(p_note)
     p_note.add_argument("--title", required=True, help="Note title")
-    p_note.add_argument("--topic", default="经验沉淀", help="Topic name")
+    p_note.add_argument(
+        "--topic",
+        default=None,
+        help="Topic name (defaults to '经验沉淀' on new notes, or preserves existing topic on --append)",
+    )
     p_note.add_argument("--tags", default="", help="Comma-separated tags")
     p_note.add_argument("--content", help="Note body text")
-    p_note.add_argument("--file", help="Read note body from UTF-8 file")
+    p_note.add_argument("--file", help="Read note body from text file (UTF-8/GB18030)")
     p_note.add_argument("--append", action="store_true", help="Append to existing note instead of overwriting")
     p_note.add_argument("--no-llm", action="store_true", help="Skip LLM enrichment")
 
@@ -190,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "save-note":
         if args.file:
-            body = Path(args.file).read_text(encoding="utf-8")
+            body = read_text_smart(Path(args.file))
         elif args.content is not None:
             body = args.content
         else:

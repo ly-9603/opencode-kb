@@ -17,6 +17,10 @@ class WikiManager:
         self.wiki_dir = wiki_dir
         self.storage = storage
 
+    @staticmethod
+    def _escape_table_cell(value: Any) -> str:
+        return str(value or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
     def _allocate_topic_slugs(self, topics: list[str]) -> dict[str, str]:
         mapping: dict[str, str] = {}
         used_slugs: set[str] = {"INDEX", "TAGS"}
@@ -75,7 +79,12 @@ class WikiManager:
                 )
                 for d in topic_docs:
                     kind = "笔记" if d["is_note"] else str(d["source_type"]).upper()
-                    lines.append(f"| `{d['doc_id']}` | {d['title']} | {kind} | {d['updated_at']} |")
+                    lines.append(
+                        f"| `{self._escape_table_cell(d['doc_id'])}` | "
+                        f"{self._escape_table_cell(d['title'])} | "
+                        f"{self._escape_table_cell(kind)} | "
+                        f"{self._escape_table_cell(d['updated_at'])} |"
+                    )
                 lines.append("")
 
             for d in topic_docs:
@@ -108,7 +117,7 @@ class WikiManager:
         if sorted_tags:
             tag_lines.extend(["| 标签 | 条目数 |", "| :--- | :---: |"])
             for t in sorted_tags:
-                tag_lines.append(f"| `{t}` | {len(tag_grouped[t])} |")
+                tag_lines.append(f"| `{self._escape_table_cell(t)}` | {len(tag_grouped[t])} |")
             tag_lines.append("")
             for t in sorted_tags:
                 tag_lines.append(f"## #{t}")
@@ -145,7 +154,9 @@ class WikiManager:
             )
             for topic in sorted_topics:
                 slug = topic_slugs[topic]
-                index_lines.append(f"| {topic} | {len(grouped[topic])} | [{slug}.md](./{slug}.md) |")
+                index_lines.append(
+                    f"| {self._escape_table_cell(topic)} | {len(grouped[topic])} | [{slug}.md](./{slug}.md) |"
+                )
         else:
             index_lines.append("*(当前知识库为空，请放入文档至 `raw/` 后执行入库，或使用 `kb_save_note` 保存笔记)*")
 

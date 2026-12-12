@@ -128,3 +128,179 @@ def test_end_to_end_lifecycle_append_delete_prune_and_doctor(fake_llm_config: KB
     assert diag["db_integrity_ok"] is True
     assert diag["dependencies"]["pdfplumber"] is True
     assert diag["dependencies"]["starlette"] is True
+
+
+def test_save_note_append_preserves_topic_and_read_doc_section_hint(
+    fake_llm_config: KBConfig,
+) -> None:
+    service = KnowledgeBaseService(fake_llm_config, llm=FakeLLMClient(fake_llm_config))
+    service.init_workspace()
+
+    # Default topic on new note when topic=None
+    default_note = service.save_note(
+        title="默认主题笔记",
+        content="默认主题内容。",
+        topic=None,
+        use_llm=False,
+    )
+    assert default_note["topic"] == "经验沉淀"
+
+    # Explicit topic preserved on append when topic=None
+    created = service.save_note(
+        title="网络排障记录",
+        content="## 初始现象\n内网 DNS 解析超时。",
+        topic="网络运维",
+        tags=["dns"],
+        use_llm=False,
+    )
+    appended = service.save_note(
+        title="网络排障记录",
+        content="## 最终方案\n切换到内网主备 DNS。",
+        topic=None,
+        tags=["resolved"],
+        use_llm=False,
+        mode="append",
+    )
+    assert appended["topic"] == "网络运维"
+    assert appended["md_path"] == created["md_path"]
+    assert set(appended["tags"]) >= {"dns", "resolved"}
+
+    missing_sec = service.read_doc(created["doc_id"], section="不存在章节")
+    assert missing_sec["found"] is True
+    assert missing_sec["section_found"] is False
+    assert missing_sec["content"] == ""
+    assert "初始现象" in missing_sec["available_sections"]
+    assert "hint" in missing_sec
+    assert "available_sections" in missing_sec["hint"]
+
+
+def test_delete_doc_requires_exact_match_no_fuzzy_substring(
+    fake_llm_config: KBConfig,
+) -> None:
+    service = KnowledgeBaseService(fake_llm_config, llm=FakeLLMClient(fake_llm_config))
+    service.init_workspace()
+
+    saved = service.save_note(
+        title="Kubernetes 网关超时排查手册",
+        content="正文内容：检查 upstream keepalive。",
+        topic="运维",
+        use_llm=False,
+    )
+
+    fuzzy_res = service.delete_doc("网关")
+    assert fuzzy_res["deleted"] is False
+    assert service.storage.get_doc(saved["doc_id"]) is not None
+
+    exact_res = service.delete_doc("Kubernetes 网关超时排查手册", delete_files=True)
+    assert exact_res["deleted"] is True
+    assert service.storage.get_doc(saved["doc_id"]) is None
+
+
+def test_ingest_cleans_stale_assets_and_preserves_canonical_frontmatter(
+    fake_llm_config: KBConfig,
+) -> None:
+    service = KnowledgeBaseService(fake_llm_config, llm=FakeLLMClient(fake_llm_config))
+    service.init_workspace()
+
+    pdf_path = fake_llm_config.raw_dir / "shrink.pdf"
+    write_scanned_image_pdf(pdf_path, pages=3)
+    res1 = service.ingest_path(pdf_path, use_llm=True)
+    assert res1["ingested"] == 1
+    doc_id = res1["ingested_doc_ids"][0]
+
+    assets_dir = fake_llm_config.assets_dir / doc_id
+    assert (assets_dir / "page_001.png").is_file()
+    assert (assets_dir / "page_002.png").is_file()
+    assert (assets_dir / "page_003.png").is_file()
+
+    # Overwrite with 1-page PDF and force re-ingest -> page_002/003 must be cleaned up
+    write_scanned_image_pdf(pdf_path, pages=1)
+    res2 = service.ingest_path(pdf_path, force=True, use_llm=True)
+    assert res2["ingested"] == 1
+    assert (assets_dir / "page_001.png").is_file()
+    assert not (assets_dir / "page_002.png").exists()
+    assert not (assets_dir / "page_003.png").exists()
+
+    # Re-ingesting canonical Markdown under docs/ preserves original source_path and source_type
+    doc_record = service.storage.get_doc(doc_id)
+    assert doc_record is not None
+    canonical_md = fake_llm_config.kb_root / doc_record["md_path"]
+    res3 = service.ingest_path(canonical_md, force=True, use_llm=False)
+    assert res3["ingested"] == 1
+    reloaded = service.storage.get_doc(doc_id)
+    assert reloaded is not None
+    assert reloaded["source_path"] == "raw/shrink.pdf"
+    assert reloaded["source_type"] == "pdf"
+
+
+def test_ingest_batches_embeddings_by_32_chunks(embedding_kb_config: KBConfig) -> None:
+    embedding_kb_config.chunking.max_chars = 220
+    embedding_kb_config.chunking.overlap_chars = 0
+    fake_llm = FakeLLMClient(embedding_kb_config)
+    service = KnowledgeBaseService(embedding_kb_config, llm=fake_llm)
+    service.init_workspace()
+
+    sections = [
+        f"## 章节 {i}\n\n这是第 {i} 段关于向量检索与内存排障的详细说明文本，确保达到独立分块大小。"
+        for i in range(1, 75)
+    ]
+    md_file = embedding_kb_config.raw_dir / "many_chunks.md"
+    md_file.write_text("# 超长分块测试\n\n" + "\n\n".join(sections), encoding="utf-8")
+
+    res = service.ingest_path(md_file, use_llm=False)
+    assert res["ingested"] == 1
+    doc_id = res["ingested_doc_ids"][0]
+
+    assert len(fake_llm.embed_calls) >= 3
+    assert all(len(batch) <= 32 for batch in fake_llm.embed_calls)
+    assert len(fake_llm.embed_calls[0]) == 32
+    assert len(fake_llm.embed_calls[1]) == 32
+
+    total_embedded = sum(len(batch) for batch in fake_llm.embed_calls)
+    assert total_embedded > 64
+    stats = service.storage.get_stats()
+    assert stats["total_vectors"] == total_embedded
+    assert stats["total_chunks"] == total_embedded
+    assert service.storage.get_doc(doc_id) is not None
+
+
+def test_rebuild_index_tolerates_corrupt_file_and_concurrent_writes(
+    fake_llm_config: KBConfig,
+    monkeypatch,
+) -> None:
+    import concurrent.futures
+    import opencode_kb.pipeline as pipeline_mod
+
+    service = KnowledgeBaseService(fake_llm_config, llm=FakeLLMClient(fake_llm_config))
+    service.init_workspace()
+
+    def _save_idx(idx: int) -> dict:
+        return service.save_note(
+            title=f"并发笔记-{idx}",
+            content=f"并发写入测试内容 {idx}",
+            topic="并发测试",
+            use_llm=False,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_save_idx, range(4)))
+    assert len(results) == 4
+    assert service.storage.get_stats()["total_notes"] == 4
+
+    corrupt_md = fake_llm_config.docs_dir / "坏文件" / "corrupt.md"
+    corrupt_md.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_md.write_text("# broken", encoding="utf-8")
+
+    orig_read = pipeline_mod.read_text_smart
+
+    def _flaky_read(path: Path) -> str:
+        if path.name == "corrupt.md":
+            raise OSError("simulated disk read failure")
+        return orig_read(path)
+
+    monkeypatch.setattr(pipeline_mod, "read_text_smart", _flaky_read)
+    rebuild_res = service.rebuild_index(use_llm=False)
+    assert rebuild_res["rebuilt_entries"] == 4
+    assert rebuild_res["failed"] == 1
+    assert len(rebuild_res["errors"]) == 1
+    assert "corrupt.md" in rebuild_res["errors"][0]["md_path"]

@@ -16,7 +16,7 @@ from conftest import (
 
 from opencode_kb.chunker import chunk_markdown
 from opencode_kb.config import KBConfig
-from opencode_kb.parsers import parse_file
+from opencode_kb.parsers import parse_file, read_text_smart
 
 
 def test_parse_markdown_and_code(temp_kb_config: KBConfig, tmp_path: Path) -> None:
@@ -148,3 +148,126 @@ def test_chunk_markdown_fences_and_table_header_preservation() -> None:
     for tc in table_chunks:
         assert "| 参数 | 默认值 | 说明 |" in tc.content
         assert tc.page_num == 2
+
+
+def test_read_text_smart_bom_gb18030_and_fallback(temp_kb_config: KBConfig, tmp_path: Path) -> None:
+    # 1) UTF-8 BOM markdown should strip \ufeff so frontmatter parses cleanly
+    bom_md = tmp_path / "bom_note.md"
+    bom_md.write_bytes(
+        "\ufeff---\ntitle: BOM 标题\ntopic: 编码\n---\n\n正文内容包含中文。".encode("utf-8")
+    )
+    assert not read_text_smart(bom_md).startswith("\ufeff")
+    parsed_bom = parse_file(bom_md, "doc-bom", temp_kb_config.assets_dir, temp_kb_config)
+    assert parsed_bom.title == "BOM 标题"
+    assert parsed_bom.existing_frontmatter["topic"] == "编码"
+
+    # 2) GB18030 / GBK encoded text & code files decode without U+FFFD replacement chars
+    gb_txt = tmp_path / "legacy_gbk.txt"
+    gb_txt.write_bytes("内网数据库配置说明：主从同步延迟排查。".encode("gb18030"))
+    parsed_gb = parse_file(gb_txt, "doc-gb", temp_kb_config.assets_dir, temp_kb_config)
+    assert "内网数据库配置说明" in parsed_gb.markdown
+    assert "\ufffd" not in parsed_gb.markdown
+
+    # 3) Undecodable binary-ish bytes fall back cleanly via UTF-8 replace
+    bad_txt = tmp_path / "corrupt.txt"
+    bad_txt.write_bytes(b"\xff\xfe\xfdhello")
+    assert "hello" in read_text_smart(bad_txt)
+
+
+def test_parse_docx_chinese_heading_styles_and_pptx_group_shapes(
+    temp_kb_config: KBConfig,
+    tmp_path: Path,
+) -> None:
+    import docx
+    from docx.enum.style import WD_STYLE_TYPE
+    from pptx import Presentation
+    from pptx.util import Inches
+    from conftest import write_sample_png_bytes
+
+    # 1) DOCX with Chinese Word heading styles: 标题, 标题 1..4
+    docx_path = tmp_path / "cn_headings.docx"
+    doc = docx.Document()
+    for style_name in ("标题", "标题 1", "标题 2", "标题 3", "标题 4"):
+        if style_name not in [s.name for s in doc.styles]:
+            doc.styles.add_style(style_name, WD_STYLE_TYPE.PARAGRAPH)
+    doc.add_paragraph("中文文档总标题", style="标题")
+    doc.add_paragraph("一级章节", style="标题 1")
+    doc.add_paragraph("二级章节", style="标题 2")
+    doc.add_paragraph("三级章节", style="标题 3")
+    doc.add_paragraph("四级章节", style="标题 4")
+    doc.save(str(docx_path))
+
+    parsed_docx = parse_file(docx_path, "doc-cn-docx", temp_kb_config.assets_dir, temp_kb_config)
+    assert parsed_docx.title == "中文文档总标题"
+    assert "# 中文文档总标题" in parsed_docx.markdown
+    assert "# 一级章节" in parsed_docx.markdown
+    assert "## 二级章节" in parsed_docx.markdown
+    assert "### 三级章节" in parsed_docx.markdown
+    assert "#### 四级章节" in parsed_docx.markdown
+
+    # 2) PPTX with nested MSO_SHAPE_TYPE.GROUP containing textbox, table, and picture
+    pptx_path = tmp_path / "grouped.pptx"
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    slide.shapes.title.text = "组合形状测试"
+
+    outer_group = slide.shapes.add_group_shape()
+    tb = outer_group.shapes.add_textbox(Inches(0.5), Inches(1.5), Inches(4), Inches(1))
+    tb.text_frame.text = "组合内文本框内容"
+
+    tbl_shape = slide.shapes.add_table(2, 2, Inches(0.5), Inches(2.5), Inches(4), Inches(1))
+    tbl_shape.table.cell(0, 0).text = "节点"
+    tbl_shape.table.cell(0, 1).text = "状态"
+    tbl_shape.table.cell(1, 0).text = "Worker-A"
+    tbl_shape.table.cell(1, 1).text = "Ready"
+    # Move graphicFrame table into the group XML to simulate PowerPoint grouped table
+    outer_group._element.append(tbl_shape._element)
+
+    inner_group = outer_group.shapes.add_group_shape()
+    import io
+
+    inner_group.shapes.add_picture(
+        io.BytesIO(write_sample_png_bytes((10, 20, 30))), Inches(5), Inches(1.5), width=Inches(1.5)
+    )
+    prs.save(str(pptx_path))
+
+    parsed_pptx = parse_file(pptx_path, "doc-grp-pptx", temp_kb_config.assets_dir, temp_kb_config)
+    assert "组合内文本框内容" in parsed_pptx.markdown
+    assert "| Worker-A | Ready |" in parsed_pptx.markdown
+    assert len(parsed_pptx.assets) == 1
+    assert (temp_kb_config.kb_root / parsed_pptx.assets[0]).is_file()
+
+
+def test_chunk_markdown_oversized_paragraph_line_overlap() -> None:
+    lines = [f"第{i:02d}行配置项说明：保持跨块上下文连续性内容。" for i in range(12)]
+    md = "\n".join(lines)
+    chunks = chunk_markdown(md, max_chars=160, overlap_chars=60)
+    assert len(chunks) >= 3
+    # Consecutive chunks from the same oversized paragraph share overlapping trailing lines
+    first_last_line = chunks[0].content.splitlines()[-1]
+    assert first_last_line in chunks[1].content
+    for ch in chunks:
+        assert len(ch.content) <= 160
+
+    # Code fence / table divider lines must NOT be carried as overlap across chunks
+    fence_lines = [
+        "```python",
+        *[f"val_{i} = 'payload_data_item_{i:02d}_value'" for i in range(12)],
+        "```",
+    ]
+    fence_chunks = chunk_markdown("\n".join(fence_lines), max_chars=180, overlap_chars=60)
+    assert len(fence_chunks) >= 2
+    assert "```" not in fence_chunks[1].content.splitlines()[0]
+
+    # Table separator line inside an oversized block must not leak into overlap
+    mixed_lines = [
+        "line_alpha_001_content_padding_xxxxxxxxxxxx",
+        "| col_a | col_b |",
+        "| :--- | :--- |",
+        "line_beta_002_content_padding_yyyyyyyyyyyyy",
+        "line_gamma_003_content_padding_zzzzzzzzzzzz",
+    ]
+    mixed_chunks = chunk_markdown("\n".join(mixed_lines), max_chars=110, overlap_chars=50)
+    assert len(mixed_chunks) >= 2
+    for ch in mixed_chunks[1:]:
+        assert not ch.content.startswith("| :---")

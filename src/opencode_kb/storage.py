@@ -59,7 +59,8 @@ class KBStorage:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             with conn:
                 yield conn
@@ -68,6 +69,7 @@ class KBStorage:
 
     def ensure_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS documents (
@@ -199,21 +201,38 @@ class KBStorage:
             ).fetchone()
             return self._row_to_doc(row)
 
-    def find_doc_flexible(self, identifier: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def find_doc_flexible(
+        self,
+        identifier: str,
+        allow_fuzzy: bool = True,
+    ) -> dict[str, Any] | None:
         """Resolve a document by exact doc_id, md_path, source_path, or title match."""
         doc = self.get_doc(identifier)
         if doc is not None:
             return doc
-        norm = identifier.replace("\\", "/").strip()
+        cleaned = identifier.strip()
+        if not cleaned:
+            return None
+        if cleaned != identifier:
+            doc = self.get_doc(cleaned)
+            if doc is not None:
+                return doc
+        norm = cleaned.replace("\\", "/")
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM documents WHERE md_path = ? OR source_path = ? OR title = ? LIMIT 1",
-                (norm, norm, identifier.strip()),
+                (norm, norm, cleaned),
             ).fetchone()
-            if row is None:
+            if row is None and allow_fuzzy:
+                escaped_title = self._escape_like(cleaned)
+                escaped_norm = self._escape_like(norm)
                 row = conn.execute(
-                    "SELECT * FROM documents WHERE title LIKE ? OR md_path LIKE ? LIMIT 1",
-                    (f"%{identifier.strip()}%", f"%{norm}%"),
+                    r"SELECT * FROM documents WHERE title LIKE ? ESCAPE '\' OR md_path LIKE ? ESCAPE '\' LIMIT 1",
+                    (f"%{escaped_title}%", f"%{escaped_norm}%"),
                 ).fetchone()
             return self._row_to_doc(row)
 

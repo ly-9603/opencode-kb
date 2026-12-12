@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from conftest import FakeLLMClient
 
-from opencode_kb.config import KBConfig
+from opencode_kb.config import KBConfig, load_config
 from opencode_kb.llm_client import LLMClient
 from opencode_kb.search import HybridSearcher
 from opencode_kb.storage import KBStorage
 from opencode_kb.tokenizer import HybridTokenizer
+from opencode_kb.wiki import WikiManager
 
 
 def _seed_sample_docs(storage: KBStorage, tok: HybridTokenizer) -> None:
@@ -241,3 +243,356 @@ def test_llm_transient_retry_and_non_retryable(fake_llm_config: KBConfig) -> Non
     with pytest.raises(RuntimeError):
         client_auth._chat([{"role": "user", "content": "hi"}])
     assert auth_fail.calls == 1
+
+
+def test_load_config_validates_timeout_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "0")
+    cfg_zero = load_config(kb_root=tmp_path / "kb1")
+    assert cfg_zero.llm.timeout_seconds == 90.0
+
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "-12.5")
+    cfg_neg = load_config(kb_root=tmp_path / "kb2")
+    assert cfg_neg.llm.timeout_seconds == 90.0
+
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "nan")
+    cfg_nan = load_config(kb_root=tmp_path / "kb3")
+    assert cfg_nan.llm.timeout_seconds == 90.0
+
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "45.5")
+    cfg_ok = load_config(kb_root=tmp_path / "kb4")
+    assert cfg_ok.llm.timeout_seconds == 45.5
+
+
+def test_storage_pragmas_and_find_doc_flexible_escaping(temp_kb_config: KBConfig) -> None:
+    storage = KBStorage(temp_kb_config.db_path)
+    tok = HybridTokenizer()
+    _seed_sample_docs(storage, tok)
+
+    with storage._connect() as conn:
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 200
+        assert str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+        assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 30000
+        assert conn.execute("PRAGMA synchronous;").fetchone()[0] == 1  # NORMAL
+        assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+
+    # allow_fuzzy=False rejects partial substring match, allows exact matches
+    assert storage.find_doc_flexible("k8s-oom-1", allow_fuzzy=False) is not None
+    assert storage.find_doc_flexible("K8s Pod OOM 排障手册", allow_fuzzy=False) is not None
+    assert storage.find_doc_flexible("OOM 排障", allow_fuzzy=False) is None
+
+    # allow_fuzzy=True escapes LIKE wildcards (% and _) so they do not match arbitrary docs
+    assert storage.find_doc_flexible("%", allow_fuzzy=True) is None
+    assert storage.find_doc_flexible("_", allow_fuzzy=True) is None
+    assert storage.find_doc_flexible("错误码大全", allow_fuzzy=True)["doc_id"] == "gateway-err-2"
+
+
+def test_doc_semantic_attaches_to_matched_chunk_and_snippet_uses_tokenizer(
+    temp_kb_config: KBConfig,
+) -> None:
+    storage = KBStorage(temp_kb_config.db_path)
+    tok = HybridTokenizer()
+
+    long_filler = "本段用于验证长正文场景下的片段居中窗口对齐能力。" * 14
+    doc_rec = {
+        "doc_id": "long-k8s-doc",
+        "source_path": "raw/long_k8s.md",
+        "md_path": "docs/运维/long-k8s-doc.md",
+        "source_type": "markdown",
+        "content_hash": "hl1",
+        "title": "容器稳定性手册",
+        "topic": "运维",
+        "tags": ["k8s", "内存溢出"],
+        "summary": "详细说明容器内存溢出时的内核行为与定位步骤。",
+        "synonyms": "内存打满, OOMKilled",
+        "hypothetical_questions": "K8s 内存溢出怎么办？",
+        "word_count": 300,
+        "page_count": 3,
+        "assets": [],
+        "is_note": False,
+    }
+    chunks = [
+        {
+            "chunk_index": 0,
+            "section_path": "目录与引言",
+            "page_num": 1,
+            "content": "本文档介绍平台常规巡检流程与值班规范，不包含底层故障细节。",
+            "section_tok": tok.tokenize_for_index("目录与引言"),
+            "content_tok": tok.tokenize_for_index(
+                "本文档介绍平台常规巡检流程与值班规范，不包含底层故障细节。"
+            ),
+        },
+        {
+            "chunk_index": 1,
+            "section_path": "常见内存溢出排查",
+            "page_num": 2,
+            "content": f"{long_filler} 当 cgroup 内存达到 limits 上限时触发内核 OOMKilled。 {long_filler}",
+            "section_tok": tok.tokenize_for_index("常见内存溢出排查"),
+            "content_tok": tok.tokenize_for_index(
+                f"{long_filler} 当 cgroup 内存达到 limits 上限时触发内核 OOMKilled。 {long_filler}"
+            ),
+        },
+    ]
+    doc_tokens = {
+        "title_tok": tok.tokenize_for_index(doc_rec["title"]),
+        "tags_tok": tok.tokenize_for_index(" ".join(doc_rec["tags"])),
+        "summary_tok": tok.tokenize_for_index(doc_rec["summary"]),
+        "synonyms_tok": tok.tokenize_for_index(doc_rec["synonyms"]),
+        "questions_tok": tok.tokenize_for_index(doc_rec["hypothetical_questions"]),
+    }
+    storage.upsert_document(doc_rec, chunks, doc_tokens)
+
+    # Pure doc-level match doc (no chunk channel hit) falls back to Chunk 0
+    pure_doc = {
+        "doc_id": "pure-meta-doc",
+        "source_path": "raw/pure_meta.md",
+        "md_path": "docs/运维/pure-meta-doc.md",
+        "source_type": "markdown",
+        "content_hash": "hp1",
+        "title": "纯元数据命中测试",
+        "topic": "运维",
+        "tags": ["巡检"],
+        "summary": "纯靠摘要和同义词命中。",
+        "synonyms": "神秘代号X99",
+        "hypothetical_questions": "",
+        "word_count": 20,
+        "page_count": 1,
+        "assets": [],
+        "is_note": False,
+    }
+    storage.upsert_document(
+        pure_doc,
+        [
+            {
+                "chunk_index": 0,
+                "section_path": "概览",
+                "page_num": 1,
+                "content": "这段正文完全不包含检索词。",
+                "section_tok": tok.tokenize_for_index("概览"),
+                "content_tok": tok.tokenize_for_index("这段正文完全不包含检索词。"),
+            }
+        ],
+        {
+            "title_tok": tok.tokenize_for_index(pure_doc["title"]),
+            "tags_tok": tok.tokenize_for_index("巡检"),
+            "summary_tok": tok.tokenize_for_index(pure_doc["summary"]),
+            "synonyms_tok": tok.tokenize_for_index("神秘代号X99"),
+            "questions_tok": "",
+        },
+    )
+
+    searcher = HybridSearcher(storage, tok, temp_kb_config, llm=None)
+
+    # 1) Chunk 1 matched body; doc_semantic must attach to Chunk 1 rather than polluting Chunk 0
+    hits = searcher.search("K8s内存溢出怎么办", top_k=5, rerank=False)
+    long_doc_hits = [h for h in hits if h["doc_id"] == "long-k8s-doc"]
+    assert len(long_doc_hits) == 1
+    assert long_doc_hits[0]["section_path"] == "常见内存溢出排查"
+    assert "doc_semantic" in long_doc_hits[0]["matched_channels"]
+    # _make_snippet should center around "内存" / "OOMKilled" instead of returning prefix only
+    assert "OOMKilled" in long_doc_hits[0]["snippet"]
+
+    # 2) Pure metadata/synonym recall still falls back to Chunk 0
+    pure_hits = searcher.search("神秘代号X99", top_k=5, rerank=False)
+    assert len(pure_hits) == 1
+    assert pure_hits[0]["doc_id"] == "pure-meta-doc"
+    assert "doc_semantic" in pure_hits[0]["matched_channels"]
+
+
+def test_make_snippet_centers_on_fullwidth_document_terms(temp_kb_config: KBConfig) -> None:
+    storage = KBStorage(temp_kb_config.db_path)
+    tok = HybridTokenizer()
+    searcher = HybridSearcher(storage, tok, temp_kb_config, llm=None)
+
+    long_prefix = "前导说明文字内容测试。" * 40
+    long_suffix = "后续收尾文字内容测试。" * 40
+    fullwidth_content = f"{long_prefix} 在 Ｋ８ｓ 集群中出现了 ＥＲＲ＿９０４２ 异常。{long_suffix}"
+
+    snippet = searcher._make_snippet(fullwidth_content, "K8s ERR_9042", None, max_len=320)
+    assert "Ｋ８ｓ" in snippet or "ＥＲＲ＿９０４２" in snippet
+    assert snippet.startswith("...")
+
+
+def test_llm_extract_json_think_variants_and_rerank_context(fake_llm_config: KBConfig) -> None:
+    # 1) Paired <think>, orphan leading </think>, trailing unclosed <think>, and raw_decode
+    assert LLMClient._extract_json('<think>{"wrong": 1}</think>\n{"ok": true}') == {"ok": True}
+    assert LLMClient._extract_json('prefilled reasoning...\n</think>\n{"ranked_ids": [2, 1]}') == {
+        "ranked_ids": [2, 1]
+    }
+    assert LLMClient._extract_json('{"terms": ["a", "b"]}\n<think>truncated thought') == {
+        "terms": ["a", "b"]
+    }
+    assert LLMClient._extract_json(
+        'Result is [bad json] -> {"ranked_ids": [1]} (note {trailing})'
+    ) == {"ranked_ids": [1]}
+    assert LLMClient._extract_json('{"text": "</think>"}') == {"text": "</think>"}
+
+    # 2) Rerank prompt preserves 320-char snippet, 180-char summary, source type, and page_num
+    captured_prompts: list[str] = []
+
+    class CapturingOpenAI:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs):
+            captured_prompts.append(kwargs["messages"][0]["content"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ranked_ids": [2, 1]}'))]
+            )
+
+    client = LLMClient(fake_llm_config, openai_client=CapturingOpenAI())
+    long_summary = "S" * 200
+    long_snippet = "P" * 340
+    reranked = client.rerank_candidates(
+        "测试查询",
+        [
+            {
+                "doc_id": "d1",
+                "title": "文档A",
+                "topic": "运维",
+                "tags": ["t1"],
+                "section_path": "S1",
+                "is_note": False,
+                "page_num": 7,
+                "summary": long_summary,
+                "snippet": long_snippet,
+            },
+            {
+                "doc_id": "n2",
+                "title": "笔记B",
+                "topic": "运维",
+                "tags": ["t2"],
+                "section_path": "S2",
+                "is_note": True,
+                "page_num": None,
+                "summary": "短摘要",
+                "snippet": "短片段",
+            },
+        ],
+        top_k=2,
+    )
+    assert [r["doc_id"] for r in reranked] == ["n2", "d1"]
+    prompt = captured_prompts[0]
+    assert "类型: 文档" in prompt
+    assert "类型: 笔记" in prompt
+    assert "页码: 7" in prompt
+    assert "S" * 180 in prompt
+    assert "S" * 181 not in prompt
+    assert "P" * 320 in prompt
+    assert "P" * 321 not in prompt
+
+
+def test_wiki_escapes_pipes_in_markdown_tables(temp_kb_config: KBConfig) -> None:
+    storage = KBStorage(temp_kb_config.db_path)
+    tok = HybridTokenizer()
+
+    # Seed 16 docs in a topic containing '|' so quick index table (>15), TAGS.md, and INDEX.md all render tables
+    for idx in range(16):
+        doc_rec = {
+            "doc_id": f"pipe-{idx}",
+            "source_path": f"raw/p{idx}.md",
+            "md_path": f"docs/t/pipe-{idx}.md",
+            "source_type": "markdown",
+            "content_hash": f"h{idx}",
+            "title": f"标题|含管道符_{idx}",
+            "topic": "主题|A",
+            "tags": ["tag|x"],
+            "summary": "摘要",
+            "synonyms": "",
+            "hypothetical_questions": "",
+            "word_count": 10,
+            "page_count": 1,
+            "assets": [],
+            "is_note": False,
+        }
+        storage.upsert_document(
+            doc_rec,
+            [
+                {
+                    "chunk_index": 0,
+                    "section_path": "正文",
+                    "page_num": 1,
+                    "content": "内容",
+                    "section_tok": "正文",
+                    "content_tok": "内容",
+                }
+            ],
+            {
+                "title_tok": tok.tokenize_for_index(doc_rec["title"]),
+                "tags_tok": "tag x",
+                "summary_tok": "摘要",
+                "synonyms_tok": "",
+                "questions_tok": "",
+            },
+        )
+
+    wiki = WikiManager(temp_kb_config.wiki_dir, storage)
+    wiki.refresh_all()
+
+    index_md = (temp_kb_config.wiki_dir / "INDEX.md").read_text(encoding="utf-8")
+    tags_md = (temp_kb_config.wiki_dir / "TAGS.md").read_text(encoding="utf-8")
+    topic_md = wiki.read_wiki("主题|A")
+
+    assert r"主题\|A" in index_md
+    assert r"`tag\|x`" in tags_md
+    assert r"标题\|含管道符_0" in topic_md
+
+
+def test_make_snippet_centers_on_fullwidth_document_terms(temp_kb_config: KBConfig) -> None:
+    storage = KBStorage(temp_kb_config.db_path)
+    tok = HybridTokenizer()
+
+    long_prefix = "本段为前置背景说明内容用于确保片段长度显著超过三百二十字符窗口限制。" * 12
+    long_suffix = "后续补充说明其他无关排查细节内容。" * 6
+    fullwidth_content = f"{long_prefix} 关键报错发生在 Ｋ８ｓ 节点返回 ＥＲＲ＿９０４２ 异常。 {long_suffix}"
+
+    doc_rec = {
+        "doc_id": "fw-doc-1",
+        "source_path": "raw/fw.md",
+        "md_path": "docs/运维/fw-doc-1.md",
+        "source_type": "markdown",
+        "content_hash": "hfw1",
+        "title": "全角报错排查",
+        "topic": "运维",
+        "tags": ["k8s"],
+        "summary": "排查全角字符记录的报错码。",
+        "synonyms": "",
+        "hypothetical_questions": "",
+        "word_count": 200,
+        "page_count": 1,
+        "assets": [],
+        "is_note": False,
+    }
+    storage.upsert_document(
+        doc_rec,
+        [
+            {
+                "chunk_index": 0,
+                "section_path": "全角日志",
+                "page_num": 1,
+                "content": fullwidth_content,
+                "section_tok": tok.tokenize_for_index("全角日志"),
+                "content_tok": tok.tokenize_for_index(fullwidth_content),
+            }
+        ],
+        {
+            "title_tok": tok.tokenize_for_index(doc_rec["title"]),
+            "tags_tok": "k8s",
+            "summary_tok": tok.tokenize_for_index(doc_rec["summary"]),
+            "synonyms_tok": "",
+            "questions_tok": "",
+        },
+    )
+
+    searcher = HybridSearcher(storage, tok, temp_kb_config, llm=None)
+    hits = searcher.search("K8s ERR_9042", rerank=False)
+    assert len(hits) == 1
+    assert "ＥＲＲ＿９０４２" in hits[0]["snippet"]
+    assert "Ｋ８ｓ" in hits[0]["snippet"]
+
+    # Also verify fullwidth exact query against halfwidth document text
+    halfwidth_doc = f"{long_prefix} exact hit K8s ERR_9042 here. {long_suffix}"
+    snippet = searcher._make_snippet(halfwidth_doc, "Ｋ８ｓ　ＥＲＲ＿９０４２", None)
+    assert "K8s ERR_9042" in snippet

@@ -18,6 +18,8 @@ from opencode_kb.config import EmbeddingHookConfig, KBConfig, LLMConfig
 logger = logging.getLogger(__name__)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_ORPHAN_CLOSE_RE = re.compile(r"\A.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_OPEN_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TOC_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 _TOC_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -126,28 +128,65 @@ class LLMClient:
         return str(content or "").strip()
 
     @staticmethod
+    def _strip_think_tags(raw_text: str) -> str:
+        cleaned = _THINK_BLOCK_RE.sub("", raw_text)
+        if "</think>" in cleaned.lower():
+            try:
+                json.loads(cleaned.strip())
+                return cleaned.strip()
+            except json.JSONDecodeError:
+                cleaned = _THINK_ORPHAN_CLOSE_RE.sub("", cleaned, count=1)
+        if "<think>" in cleaned.lower():
+            try:
+                json.loads(cleaned.strip())
+                return cleaned.strip()
+            except json.JSONDecodeError:
+                cleaned = _THINK_UNCLOSED_OPEN_RE.sub("", cleaned)
+        return cleaned.strip()
+
+    @staticmethod
     def _extract_json(raw_text: str) -> dict[str, Any] | list[Any]:
-        cleaned = _THINK_BLOCK_RE.sub("", raw_text).strip()
-        fence_match = _JSON_FENCE_RE.search(cleaned)
-        if fence_match:
-            cleaned = fence_match.group(1).strip()
+        cleaned = LLMClient._strip_think_tags(raw_text)
+        decoder = json.JSONDecoder()
+
+        for fence_match in _JSON_FENCE_RE.finditer(cleaned):
+            fenced = fence_match.group(1).strip()
+            if not fenced:
+                continue
+            try:
+                parsed = json.loads(fenced)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            for m in re.finditer(r"[\{\[]", fenced):
+                try:
+                    obj, _ = decoder.raw_decode(fenced, m.start())
+                    if isinstance(obj, (dict, list)):
+                        return obj
+                except json.JSONDecodeError:
+                    continue
 
         try:
-            return json.loads(cleaned)
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, (dict, list)):
+                return parsed
         except json.JSONDecodeError:
             pass
 
-        start_obj = cleaned.find("{")
-        start_arr = cleaned.find("[")
-        candidates = [idx for idx in (start_obj, start_arr) if idx != -1]
-        if not candidates:
+        found_candidate = False
+        for m in re.finditer(r"[\{\[]", cleaned):
+            found_candidate = True
+            try:
+                obj, _ = decoder.raw_decode(cleaned, m.start())
+                if isinstance(obj, (dict, list)):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+
+        if not found_candidate:
             raise ValueError("No JSON object or array found in LLM response")
-        start = min(candidates)
-        end_char = "}" if cleaned[start] == "{" else "]"
-        end = cleaned.rfind(end_char)
-        if end <= start:
-            raise ValueError("Malformed JSON boundaries in LLM response")
-        return json.loads(cleaned[start : end + 1])
+        raise ValueError("Malformed JSON boundaries in LLM response")
 
     @staticmethod
     def _extract_toc(content: str, max_items: int = 80) -> str:
@@ -261,7 +300,7 @@ class LLMClient:
         ]
         try:
             raw = self._chat(messages, max_tokens=4096)
-            return _THINK_BLOCK_RE.sub("", raw).strip()
+            return self._strip_think_tags(raw)
         except Exception as exc:
             logger.warning("Vision parsing failed, keeping text fallback: %s", exc)
             return ""
@@ -414,12 +453,15 @@ class LLMClient:
         id_map: dict[int, dict[str, Any]] = {}
         for idx, cand in enumerate(candidates, start=1):
             id_map[idx] = cand
-            snippet = str(cand.get("snippet", "")).replace("\n", " ")[:260]
-            summary = str(cand.get("summary", "")).replace("\n", " ")[:100]
+            snippet = str(cand.get("snippet", "")).replace("\n", " ")[:320]
+            summary = str(cand.get("summary", "")).replace("\n", " ")[:180]
             tags = ",".join(str(t) for t in (cand.get("tags") or []))
+            kind = "笔记" if cand.get("is_note") else "文档"
+            page_num = cand.get("page_num")
+            page_info = f" | 页码: {page_num}" if page_num is not None else ""
             lines.append(
-                f"[{idx}] 标题: {cand.get('title', '')} | 主题: {cand.get('topic', '')} | "
-                f"标签: [{tags}] | 章节: {cand.get('section_path', '')} | "
+                f"[{idx}] 类型: {kind} | 标题: {cand.get('title', '')} | 主题: {cand.get('topic', '')} | "
+                f"标签: [{tags}] | 章节: {cand.get('section_path', '')}{page_info} | "
                 f"摘要: {summary} | 片段: {snippet}"
             )
 

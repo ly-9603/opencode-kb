@@ -112,3 +112,114 @@ def test_mcp_server_8_tools_and_stdout_hygiene(fake_llm_config: KBConfig, capsys
 
     captured = capsys.readouterr()
     assert captured.out == ""
+
+
+def test_mcp_tool_annotations_and_boundary_behaviors(fake_llm_config: KBConfig) -> None:
+    fake_llm = FakeLLMClient(fake_llm_config)
+    service = KnowledgeBaseService(fake_llm_config, llm=fake_llm)
+    service.init_workspace()
+
+    mcp = create_mcp_server(config=fake_llm_config, service=service)
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    assert len(tools) == 8
+
+    readonly_tools = {"kb_browse_wiki", "kb_search", "kb_read_doc", "kb_list_docs", "kb_status"}
+    for name, tool in tools.items():
+        assert tool.title, f"{name} missing title"
+        assert tool.annotations is not None, f"{name} missing annotations"
+        assert tool.annotations.openWorldHint is False
+        if name in readonly_tools:
+            assert tool.annotations.readOnlyHint is True
+            assert tool.annotations.destructiveHint is False
+            assert tool.annotations.idempotentHint is True
+        elif name == "kb_save_note":
+            assert tool.annotations.readOnlyHint is False
+            assert tool.annotations.destructiveHint is False
+            assert tool.annotations.idempotentHint is False
+        elif name == "kb_ingest":
+            assert tool.annotations.readOnlyHint is False
+            assert tool.annotations.destructiveHint is False
+            assert tool.annotations.idempotentHint is True
+        elif name == "kb_delete":
+            assert tool.annotations.readOnlyHint is False
+            assert tool.annotations.destructiveHint is True
+            assert tool.annotations.idempotentHint is True
+
+    # kb_save_note: omitted topic in append mode preserves existing topic
+    first = json.loads(
+        _unwrap_text(
+            asyncio.run(
+                mcp.call_tool(
+                    "kb_save_note",
+                    {
+                        "title": "内网代理配置",
+                        "content": "## 配置步骤\n设置 HTTPS_PROXY。",
+                        "topic": "网络基建",
+                    },
+                )
+            )
+        )
+    )
+    assert first["topic"] == "网络基建"
+
+    appended = json.loads(
+        _unwrap_text(
+            asyncio.run(
+                mcp.call_tool(
+                    "kb_save_note",
+                    {
+                        "title": "内网代理配置",
+                        "content": "补充 NO_PROXY 白名单。",
+                        "mode": "append",
+                    },
+                )
+            )
+        )
+    )
+    assert appended["topic"] == "网络基建"
+
+    # kb_ingest: missing path returns structured error JSON and supports use_llm=False
+    bad_ingest = json.loads(
+        _unwrap_text(
+            asyncio.run(
+                mcp.call_tool(
+                    "kb_ingest",
+                    {"path": str(fake_llm_config.kb_root / "missing.pdf"), "use_llm": False},
+                )
+            )
+        )
+    )
+    assert bad_ingest["failed"] == 1
+    assert bad_ingest["ingested"] == 0
+    assert len(bad_ingest["errors"]) == 1
+
+    # kb_search: empty query returns total_hits=0 and hint; out-of-range top_k is clamped safely
+    empty_search = json.loads(
+        _unwrap_text(asyncio.run(mcp.call_tool("kb_search", {"query": "   "})))
+    )
+    assert empty_search["total_hits"] == 0
+    assert "hint" in empty_search
+
+    clamped_search = json.loads(
+        _unwrap_text(
+            asyncio.run(
+                mcp.call_tool("kb_search", {"query": "HTTPS_PROXY", "top_k": 999, "rerank": False})
+            )
+        )
+    )
+    assert clamped_search["total_hits"] >= 1
+
+    # kb_read_doc: missing section returns hint; small max_chars clamps cleanly (>=200)
+    missing_sec = json.loads(
+        _unwrap_text(
+            asyncio.run(
+                mcp.call_tool(
+                    "kb_read_doc",
+                    {"doc_id": first["doc_id"], "section": "不存在", "max_chars": 10},
+                )
+            )
+        )
+    )
+    assert missing_sec["found"] is True
+    assert missing_sec["section_found"] is False
+    assert "hint" in missing_sec

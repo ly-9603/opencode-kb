@@ -19,16 +19,28 @@ _CJK_FILLER_SPLIT_RE = re.compile(
 _FULLWIDTH_TRANS = str.maketrans(
     {
         "\u3000": " ",
-        "：": ":",
-        "，": ",",
+        **{chr(code): chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)},
         "。": ".",
-        "（": "(",
-        "）": ")",
-        "／": "/",
-        "－": "-",
-        "＿": "_",
+        "、": ",",
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+        "【": "[",
+        "】": "]",
+        "《": "<",
+        "》": ">",
+        "「": '"',
+        "」": '"',
+        "『": '"',
+        "』": '"',
     }
 )
+
+
+def translate_fullwidth(text: str) -> str:
+    """Normalize fullwidth ASCII and common CJK punctuation 1-to-1 to halfwidth equivalents."""
+    return text.translate(_FULLWIDTH_TRANS)
 
 _QUERY_STOPWORDS: frozenset[str] = frozenset(
     {

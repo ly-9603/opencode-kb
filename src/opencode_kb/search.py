@@ -8,7 +8,7 @@ from typing import Any
 from opencode_kb.config import KBConfig
 from opencode_kb.llm_client import LLMClient
 from opencode_kb.storage import KBStorage
-from opencode_kb.tokenizer import HybridTokenizer
+from opencode_kb.tokenizer import HybridTokenizer, translate_fullwidth
 
 
 class HybridSearcher:
@@ -26,26 +26,45 @@ class HybridSearcher:
         self.config = config
         self.llm = llm
 
-    @staticmethod
-    def _make_snippet(content: str, query: str, extra_terms: list[str] | None, max_len: int = 320) -> str:
+    def _make_snippet(
+        self,
+        content: str,
+        query: str,
+        extra_terms: list[str] | None,
+        max_len: int = 320,
+    ) -> str:
         clean = re.sub(r"\s+", " ", content).strip()
         if len(clean) <= max_len:
             return clean
 
-        needles = [t.strip().lower() for t in [query, *(extra_terms or [])] if len(t.strip()) >= 2]
-        lower_clean = clean.lower()
+        lower_clean = translate_fullwidth(clean).lower()
+        needles: list[str] = []
+        seen: set[str] = set()
+
+        def add_needle(term: str) -> None:
+            t = translate_fullwidth(term).strip().lower()
+            if len(t) >= 2 and t not in seen:
+                seen.add(t)
+                needles.append(t)
+
+        add_needle(query)
+        for et in extra_terms or []:
+            add_needle(et)
+
+        raw_tokens = self.tokenizer.tokenize(query)
+        for et in extra_terms or []:
+            raw_tokens.extend(self.tokenizer.tokenize(et))
+        for tok in self.tokenizer._filter_query_tokens(raw_tokens):
+            add_needle(tok)
+
+        needles.sort(key=len, reverse=True)
+
         hit_pos = -1
         for needle in needles:
             pos = lower_clean.find(needle)
             if pos != -1:
                 hit_pos = pos
                 break
-        if hit_pos == -1:
-            for part in re.findall(r"[A-Za-z0-9_.\-]+|[\u4e00-\u9fff]{2,}", query):
-                pos = lower_clean.find(part.lower())
-                if pos != -1:
-                    hit_pos = pos
-                    break
 
         if hit_pos == -1:
             return clean[:max_len].rstrip() + "..."
@@ -143,40 +162,64 @@ class HybridSearcher:
         rrf_k = max(1, self.config.search.rrf_k)
         fused: dict[int, dict[str, Any]] = {}
 
-        channels: list[tuple[str, float, list[dict[str, Any]]]] = [
-            ("doc_semantic", float(self.config.search.doc_channel_weight), doc_hits),
+        def _ensure_fused_entry(row: dict[str, Any]) -> dict[str, Any]:
+            cid = int(row["chunk_id"])
+            entry = fused.get(cid)
+            if entry is None:
+                entry = {
+                    "chunk_id": cid,
+                    "doc_id": row["doc_id"],
+                    "title": row["title"],
+                    "topic": row["topic"],
+                    "tags": row["tags"],
+                    "md_path": row["md_path"],
+                    "source_path": row["source_path"],
+                    "section_path": row["section_path"],
+                    "page_num": row["page_num"],
+                    "is_note": row["is_note"],
+                    "summary": row["summary"],
+                    "snippet": self._make_snippet(row["content"], query, extra_terms),
+                    "score": 0.0,
+                    "matched_channels": [],
+                    "reranked": False,
+                }
+                fused[cid] = entry
+            return entry
+
+        chunk_channels: list[tuple[str, float, list[dict[str, Any]]]] = [
             ("fts_bm25", 1.0, fts_hits),
             ("fts_and_boost", float(self.config.search.and_boost_weight), and_hits),
             ("trigram", 1.0, tri_hits),
             ("vector", float(self.config.search.vector_channel_weight), vec_hits),
         ]
 
-        for channel_name, weight, rows in channels:
+        for channel_name, weight, rows in chunk_channels:
             for rank, row in enumerate(rows, start=1):
-                cid = int(row["chunk_id"])
-                entry = fused.get(cid)
-                if entry is None:
-                    entry = {
-                        "chunk_id": cid,
-                        "doc_id": row["doc_id"],
-                        "title": row["title"],
-                        "topic": row["topic"],
-                        "tags": row["tags"],
-                        "md_path": row["md_path"],
-                        "source_path": row["source_path"],
-                        "section_path": row["section_path"],
-                        "page_num": row["page_num"],
-                        "is_note": row["is_note"],
-                        "summary": row["summary"],
-                        "snippet": self._make_snippet(row["content"], query, extra_terms),
-                        "score": 0.0,
-                        "matched_channels": [],
-                        "reranked": False,
-                    }
-                    fused[cid] = entry
+                entry = _ensure_fused_entry(row)
                 entry["score"] += weight / (rrf_k + rank)
                 if channel_name not in entry["matched_channels"]:
                     entry["matched_channels"].append(channel_name)
+
+        best_chunk_by_doc: dict[str, dict[str, Any]] = {}
+        for entry in fused.values():
+            did = str(entry["doc_id"])
+            prev = best_chunk_by_doc.get(did)
+            if prev is None or (entry["score"], -entry["chunk_id"]) > (
+                prev["score"],
+                -prev["chunk_id"],
+            ):
+                best_chunk_by_doc[did] = entry
+
+        doc_weight = float(self.config.search.doc_channel_weight)
+        for rank, row in enumerate(doc_hits, start=1):
+            did = str(row["doc_id"])
+            target = best_chunk_by_doc.get(did)
+            if target is None:
+                target = _ensure_fused_entry(row)
+                best_chunk_by_doc[did] = target
+            target["score"] += doc_weight / (rrf_k + rank)
+            if "doc_semantic" not in target["matched_channels"]:
+                target["matched_channels"].append("doc_semantic")
 
         ranked = sorted(fused.values(), key=lambda x: x["score"], reverse=True)
 

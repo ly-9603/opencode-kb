@@ -87,6 +87,25 @@ def _table_to_markdown(rows: list[list[Any]]) -> str:
     return "\n".join([header, sep, *body])
 
 
+def read_text_smart(file_path: Path) -> str:
+    """Read text handling UTF-8 BOM, UTF-8, GB18030/GBK, and lossy UTF-8 fallback."""
+    raw_bytes = file_path.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    if has_bom:
+        try:
+            return raw_bytes.decode("utf-8-sig", errors="strict")
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return raw_bytes.decode(encoding, errors="strict")
+        except UnicodeDecodeError:
+            continue
+    if has_bom:
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def split_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
     """Split optional YAML frontmatter from Markdown body."""
     match = _FRONTMATTER_RE.match(raw_text)
@@ -295,13 +314,13 @@ def _parse_docx(
             text = para.text.strip()
             if not text:
                 continue
-            style_name = (para.style.name if para.style else "") or ""
+            style_name = ((para.style.name if para.style else "") or "").strip()
             lower_style = style_name.lower()
-            if lower_style == "title":
+            if lower_style == "title" or style_name == "标题":
                 title = text
                 blocks.append(f"# {text}")
-            elif lower_style.startswith("heading"):
-                digits = "".join(ch for ch in lower_style if ch.isdigit())
+            elif lower_style.startswith("heading") or style_name.startswith("标题"):
+                digits = "".join(ch for ch in style_name if ch.isdigit())
                 level = min(max(int(digits) if digits else 2, 1), 4)
                 if level == 1 and title == file_path.stem:
                     title = text
@@ -394,12 +413,17 @@ def _parse_pptx(
         text_blocks: list[str] = [f"<!-- page: {slide_num} -->", heading]
         slide_images: list[tuple[str, str]] = []
 
-        for shape in slide.shapes:
-            if shape.has_text_frame:
+        def _process_shape(shape: Any) -> None:
+            nonlocal img_idx
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                for child_shape in getattr(shape, "shapes", ()):
+                    _process_shape(child_shape)
+                return
+            if getattr(shape, "has_text_frame", False):
                 txt = shape.text_frame.text.strip()
                 if txt and txt != slide_title:
                     text_blocks.append(txt)
-            if shape.has_table:
+            if getattr(shape, "has_table", False):
                 rows = [[cell.text for cell in row.cells] for row in shape.table.rows]
                 tmd = _table_to_markdown(rows)
                 if tmd:
@@ -408,7 +432,7 @@ def _parse_pptx(
                 blob = shape.image.blob
                 blob_hash = hashlib.sha256(blob).hexdigest()
                 if blob_hash in seen_hashes:
-                    continue
+                    return
                 seen_hashes.add(blob_hash)
 
                 img_idx += 1
@@ -423,6 +447,9 @@ def _parse_pptx(
                         vision_tasks.append((vkey, png_bytes, f"PPT《{title}》第 {slide_num} 页配图"))
                 except Exception as exc:
                     logger.warning("Failed extracting pptx image on slide %d: %s", slide_num, exc)
+
+        for shape in slide.shapes:
+            _process_shape(shape)
 
         notes_text = ""
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
@@ -496,7 +523,7 @@ def _parse_xlsx(file_path: Path) -> ParsedDocument:
 
 
 def _parse_markdown(file_path: Path) -> ParsedDocument:
-    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    raw = read_text_smart(file_path)
     fm, body = split_frontmatter(raw)
     title = str(fm.get("title") or "").strip()
     if not title:
@@ -513,7 +540,7 @@ def _parse_markdown(file_path: Path) -> ParsedDocument:
 
 
 def _parse_text_or_code(file_path: Path) -> ParsedDocument:
-    raw = file_path.read_text(encoding="utf-8", errors="replace").strip()
+    raw = read_text_smart(file_path).strip()
     ext = file_path.suffix.lower()
     if ext == ".txt":
         return ParsedDocument(
